@@ -235,11 +235,12 @@ namespace Pb430Sim
             int m1a = AccRegs[0x1A] & 0x18;
             int idx = (phys & 0x1FFFC) >> 2;
             int tag = (phys >> 17) & 0x7F;
-            uint wsFault = ((AccRegs[0x04] & 0x20) == 0) ? 0x80000000u : 0u;
+            uint wsFault = ((AccRegs[0x04] & 0x20) == 0) ? 0x00010000u : 0u;
 
-            if (m1a == 0x10) return SramData[idx] | wsFault;
+            if (m1a == 0x10) return SramData[idx] ^ wsFault;
 
             bool b16 = (AccRegs[0x04] & 0x10) != 0;
+            bool is128BitLine = (AccRegs[0x04] & 0x06) == 0x06; // TRUE 128-bit line: b2=1, b1=1 (04h=37h/27h/17h/3Fh)!
             int line = b16 ? (idx & ~3) : idx;
 
             if (m1a == 0x08)
@@ -258,11 +259,13 @@ namespace Pb430Sim
                 return dram;
             }
 
-            if (SramTag[line] == tag) return SramData[idx] | wsFault;
+            if (SramTag[line] == tag) return SramData[idx] ^ wsFault;
 
-            uint staleLeadOff = SramData[idx];
-            bool leadOffFixed = ((AccRegs[0x01] & 0x01) == 0) ||     // 01h=92h/90h 1-WS DRAM Read!
-                                ((AccRegs[0x1A] & 0x80) != 0);       // 1Ah=A4h Front-End ADS Delay!
+            if (!is128BitLine)
+            {
+                SramData[idx] = dram;
+                return SramData[idx] ^ wsFault;
+            }
 
             if (SramDirty[line] && SramTag[line] >= 0)
             {
@@ -277,15 +280,11 @@ namespace Pb430Sim
             if (b16)
             {
                 int pBase = phys & ~0xF;
-                for (int w = 0; w < 4; w++)
-                {
-                    if (w == 0 && !leadOffFixed) continue; // Exact Run-2 Dword-0 bug: Dwords 1..3 fill, Dword 0 stays stale!
-                    SramData[line + w] = RawDram32(pBase + (w << 2));
-                }
+                for (int w = 0; w < 4; w++) SramData[line + w] = RawDram32(pBase + (w << 2));
             }
-            else if (leadOffFixed) SramData[idx] = dram;
+            else SramData[idx] = dram;
 
-            return (leadOffFixed ? SramData[idx] : staleLeadOff) | wsFault;
+            return SramData[idx] ^ wsFault;
         }
 
         void BusWrite32(int phys, uint val)
@@ -477,10 +476,10 @@ namespace Pb430Sim
                     }
                 }
 
-                if (CS == 0x1000 && ArmedForTuning && (AccRegs[0x04] & 0x01) != 0 && (AccRegs[0x1A] & 0x04) == 0)
+                if (CS == 0x1000 && ArmedForTuning && (AccRegs[0x04] & 0x09) == 0x09)
                 {
-                    // Simulate hard lockup when MPOL=0 (wrong comparator polarity, #20/#21)!
-                    throw new LockupException("Simulated MPOL=0 comparator bus lockup");
+                    // Simulate hard lockup when 486 Cache Burst (04h b3=1, e.g. #45 04=3Bh) is enabled, matching real PB430!
+                    throw new LockupException("Simulated 04h b3=1 (486 CB+) bus lockup");
                 }
 
                 if (Disk[67 * 512 + 0x08] == 4 && Disk[67 * 512 + 0x0A] == 0 && IsStockSafe())
@@ -1061,7 +1060,7 @@ $keys = New-Object 'System.Collections.Generic.Queue[uint16]'
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 while ($true) {
     try {
-        $vm.RunUntilDoneOrLock(1500000000L, $keys)
+        $vm.RunUntilDoneOrLock(4000000000L, $keys)
         break
     } catch [Pb430Sim.LockupException] {
         $vm.ResetsTriggered++
@@ -1091,11 +1090,10 @@ $lines | Select-Object -First 75 | ForEach-Object { Write-Host $_ }
 # Assertions on final simulated RESULTS.TXT
 if (-not $rptText.Contains("ALL 3 ROUNDS COMPLETE")) { throw "Report missing ALL 3 ROUNDS COMPLETE!" }
 if (-not $rptText.Contains("BootRegs(00..1Ch): 20 93 39 54 18 33 18 03 04 05 00 20 00 24 10 82")) { throw "BootRegs snapshot mismatch!" }
-if (-not $rptText.Contains("FAIL(Gate2)    CAFEBABE/55667788")) { throw "Expected exact Run-2 FAIL(Gate2) CAFEBABE/55667788 display!" }
-if (-not $rptText.Contains("10 B2: 01h=92h 1WS-Rd WB  PASS R3 (OK)")) { throw "#10 (01h=92h) should PASS R3!" }
-if (-not $rptText.Contains("16 C2: 1Ah=A4h ADS-Dly WB PASS R3 (OK)")) { throw "#16 (1Ah=A4h) should PASS R3!" }
-if (-not $rptText.Contains("20 C6: 1Ah=20h MPOL=High  FAIL(Gate2)")) { throw "#20 (MPOL=High w/o ADS-Dly) should safely FAIL(Gate2)!" }
-if (-not $rptText.Contains("21 C7: 1Ah=A0h ADS+MPOL0  LOCKED@R1")) { throw "#21 (ADS+MPOL0) should be marked LOCKED@R1!" }
+if (-not $rptText.Contains("03 A1: 04=37h 128b Bst WT PASS R3 (OK)")) { throw "#03 (04=37h WT) should PASS R3!" }
+if (-not $rptText.Contains("15 B1: 04=37h 128b Bst WB PASS R3 (OK)")) { throw "#15 (04=37h WB) should PASS R3!" }
+if (-not $rptText.Contains("32 C4: 04=17h 0WS 128b WT FAIL(Gate1)")) { throw "#32 (04=17h 0WS on 20ns Data SRAM) should FAIL(Gate1)!" }
+if (-not $rptText.Contains("38 C10:04=3Fh 128b+CB+ WT LOCKED@R1")) { throw "#38 (04=3Fh CB+) should test lockup reset!" }
 
 $logBytes = [Pb430Tools.Fat12Builder]::ReadFileFromFat12($vm.Disk, 'BOOTLOG.TXT')
 $logText  = [System.Text.Encoding]::ASCII.GetString($logBytes)
@@ -1104,4 +1102,27 @@ Write-Host "--- Sample tail of A:\BOOTLOG.TXT from simulated AUTOTUNE.IMG ---"
 if (-not $logText.Contains("LOCKUP RECOVERED") -or -not $logText.Contains("ALL 3 ROUNDS COMPLETE")) {
     throw "BOOTLOG.TXT missing expected verbose recovery/completion entries!"
 }
-Write-Host "ALL CRASH-SAFETY, RESET-RECOVERY, SOFT-GATE, BOOTLOG, AND FAT12 REPORT ASSERTIONS PASSED!"
+
+# Verify 1) [R] -> [Y] Retest All from Complete Screen (ST_PHASE==4 -> 1) and
+#        2) Windows Explorer delete (0xE5 on RESULTS.TXT) self-heals FAT12 + restarts!
+$doneCopy1 = [byte[]]$vm.Disk.Clone()
+$vmRetest = New-Object Pb430Sim.PcMachine(,$doneCopy1)
+$kRetest = New-Object 'System.Collections.Generic.Queue[uint16]'
+$kRetest.Enqueue(0x1352) # 'R' on Complete Screen
+$kRetest.Enqueue(0x1559) # 'Y' to confirm wipe & retest all
+$kRetest.Enqueue(0x1051) # 'Q' during/after profile #00 or next poll
+$vmRetest.RunUntilDoneOrLock(25000000L, $kRetest)
+if ($vmRetest.Disk[67 * 512 + 0x08] -ne 1) { throw "Complete Screen [R]->[Y] failed to reset ST_PHASE to Round 1!" }
+Write-Host "[SIM] Verified [R]->[Y] Retest All from Complete Screen resets cleanly to Round 1!"
+
+$doneCopy2 = [byte[]]$vm.Disk.Clone()
+$doneCopy2[19 * 512 + 96] = 0xE5 # Simulate deleting RESULTS.TXT in Windows Explorer
+$vmHeal = New-Object Pb430Sim.PcMachine(,$doneCopy2)
+$kHeal = New-Object 'System.Collections.Generic.Queue[uint16]'
+$kHeal.Enqueue(0x1051) # 'Q' during 2s boot countdown
+$vmHeal.RunUntilDoneOrLock(15000000L, $kHeal)
+if ($vmHeal.Disk[19 * 512 + 96] -ne [byte][char]'R' -or $vmHeal.Disk[67 * 512 + 0x08] -ne 1) {
+    throw "Windows delete self-heal failed to restore RESULTS.TXT dir entry or reset ST_PHASE!"
+}
+Write-Host "[SIM] Verified deleting RESULTS.TXT in Windows self-heals FAT12 and resets to Round 1!"
+Write-Host "ALL CRASH-SAFETY, RESET-RECOVERY, RETEST-ALL, FAT12 SELF-HEAL, AND REPORT ASSERTIONS PASSED!"

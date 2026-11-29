@@ -1,6 +1,6 @@
 # pb430-acc2168-tuner (`ACCTUNE.COM` & `AUTOTUNE.IMG`)
 
-A pure 16-bit MS-DOS opt-in chipset, CPU L1 / External L2 cache, and Cirrus VLB VGA diagnostic & tuner (`ACCTUNE.COM`, 6,982 bytes) plus a **reset-proof, self-booting 1.44 MB FAT12 progressive auto-tuner floppy** (`AUTOTUNE.IMG` / `AUTOTUNE.COM` v1.2) for **ACC Micro 2046 / 2168 / 2168GT** 486 motherboards, developed and real-hardware tested on a **Packard Bell PB430** (Legend Elite 2038).
+A pure 16-bit MS-DOS opt-in chipset, CPU L1 / External L2 cache, and Cirrus VLB VGA diagnostic & tuner (`ACCTUNE.COM`, 6,997 bytes) plus a **reset-proof, self-booting 1.44 MB FAT12 progressive auto-tuner floppy** (`AUTOTUNE.IMG` / `AUTOTUNE.COM` v1.4) for **ACC Micro 2046 / 2168 / 2168GT** 486 motherboards, developed and real-hardware tested across 6 progressive sweeps on a **Packard Bell PB430** (Legend Elite 2038).
 
 Running `ACCTUNE` with **no arguments** is completely **read-only**: it prints the live ACC2168 register values (`04h`, `05h`, `0Bh`, `18h`, `19h`, `1Ah`, `1Dh`, `1Eh`), decoded DRAM & L1/L2 cache state, and usage help without modifying hardware (and without touching VGA ports unless a Cirrus VGA flag is requested). Every tweak is strictly opt-in, combinable, and reversible.
 
@@ -13,7 +13,7 @@ ACCTUNE /L1+  | /L1-        CPU L1 Cache ON/OFF (CR0 CD/NW + WBINVD + BDA 40:BA;
 ACCTUNE /L2+  | /L2-        Ext L2 Cache ON (auto CMOS or /L232..512) / flush+OFF (Real Mode)
 ACCTUNE /WT   | /WB         Ext L2 Write-Through / Write-Back policy (1Eh b5; /L2WT, /L2WB)
 ACCTUNE /CW1  | /CW0        Ext L2 Wait States: 1-WS (20ns SRAM) / 0-WS (15ns SRAM) (04h b5)
-ACCTUNE /LB4  | /LB16       Ext L2 4-byte non-burst (04h=23h) vs 16-byte burst line (35h)
+ACCTUNE /LB4 | /LB8 | /LB16 Ext L2 non-burst (23h), 8B burst (33h), or true 16B burst (37h)
 ACCTUNE /CB+  | /CB-        Ext L2 486 Cache Burst ON/OFF (04h b3)
 ACCTUNE /PC+  | /PC-        DRAM Precharge +1T (0Bh=15h BIOS L2 std) / 0T (05h)
 ACCTUNE /RA+  | /RA-        DRAM Read-Ahead ON/OFF (18h b5; BIOS L2 uses /RA-)
@@ -77,7 +77,7 @@ Boot clean Real-Mode DOS (`F5` at `"Starting MS-DOS..."` or before `EMM386.EXE` 
 
 ---
 
-## `AUTOTUNE.IMG` & `AUTOTUNE.COM` — Reset-Proof Progressive Auto-Tuner (v1.2)
+## `AUTOTUNE.IMG` & `AUTOTUNE.COM` — Reset-Proof Progressive Auto-Tuner (v1.4)
 
 Because aggressive DRAM or L2 cache register combinations can hard-lock the 486 local bus, `AUTOTUNE.IMG` provides a **self-booting 1.44 MB FAT12 floppy** (`PB430_TUNE`) that survives physical **RESET** button presses and automatically narrows down stable chipset/cache profiles across three progressive stress rounds.
 
@@ -85,40 +85,41 @@ Because aggressive DRAM or L2 cache register combinations can hard-lock the 486 
 
 - **Zero-DOS Standalone Boot + Dual-Mode `.COM`:**
   - `boot.asm` (512-byte custom FAT12 boot sector at `LBA 0`) loads `AUTOTUNE.COM` directly into Real Mode (`1000:0100h`) without requiring `IO.SYS`, `MSDOS.SYS`, or `COMMAND.COM`—and automatically scrubs dirty warm-reset ACC2168 registers (`0Bh != 05h` or `04h b0=1`) while preserving clean cold-POST values for diagnostic capture.
-  - `AUTOTUNE.COM` (`16,148` bytes) also runs directly from a Real-Mode MS-DOS prompt (aborting safely if `V86` mode is active).
-- **Clean 6-File FAT12 Disk Layout (`PB430_TUNE`):**
-  - `AUTOTUNE.COM` — 48-profile progressive auto-tuner & L2 lead-off timing sweep
-  - `AUTOTUNE.STA` — `1,024`-byte checksummed binary crash-recovery & `M0`/`W1` readback state
-  - `RESULTS.TXT` — Plain-text ranked MB/s leaderboard + cold-POST `BootRegs` snapshot + 48-profile `M0/W1` hex table (readable directly on any Windows/DOS PC)
+  - `AUTOTUNE.COM` (`16,344` bytes) also runs directly from a Real-Mode MS-DOS prompt (aborting safely if `V86` mode is active).
+- **Clean 6-File Self-Healing FAT12 Disk Layout (`PB430_TUNE`):**
+  - `AUTOTUNE.COM` — 48-profile progressive auto-tuner & L2 timing sweep
+  - `AUTOTUNE.STA` — `1,024`-byte checksummed binary crash-recovery & gate readback state
+  - `RESULTS.TXT` — Plain-text ranked MB/s leaderboard + cold-POST `BootRegs` snapshot + 48-profile gate hex table (readable directly on any Windows/DOS PC)
   - `BOOTLOG.TXT` — `16 KB` chronological play-by-play log persisted across all boots & resets
   - `ACCTUNE.COM` — Manual CLI chipset / L1 / L2 / Cirrus VLB tuner
   - `README.TXT` — On-disk quick-reference guide
+  - *(Deleting `RESULTS.TXT`, `BOOTLOG.TXT`, or `AUTOTUNE.STA` in Windows Explorer automatically self-heals the FAT12 directory/FAT sectors and starts a fresh sweep on next boot.)*
 - **Reset-Proof Pre-Commit State Machine:**
   - Before writing *any* hardware register for profile `#N`, `AUTOTUNE` sets `IN_FLIGHT = 1`, flushes `AUTOTUNE.STA` + `RESULTS.TXT` + `BOOTLOG.TXT` via verified `INT 13h` sector writes, and waits `550 ms` (`10` PIT ticks) for the floppy drive head/write gate to settle.
   - If the machine freezes, pressing physical **RESET** reboots into `AUTOTUNE`, which detects `IN_FLIGHT == 1`, marks profile `#N` as `LOCKED@Rn`, auto-skips dependent child variants, and immediately resumes at `#N+1`.
 - **3 Progressive Rounds + Soft `D000h` L2 Gate:**
-  - **L2 Soft Gate (`D000:0000` Shadow RAM):** Every L2 profile first runs an isolated 6-step tag/fill/evict check (`H0 M0 W1 M1 WR EV`) from internal ACC2168 Shadow RAM; any mismatch is softly caught (`FAIL(Gatek)` with exact `M0/W1` hex readbacks recorded) and scrubbed back to safe stock before cached DRAM code ever executes.
+  - **L2 Soft Gate (`D000:0000` Shadow RAM):** Every L2 profile first runs an isolated 6-step tag/fill/evict check (`H0 M0 W1 M1 WR EV`) from internal ACC2168 Shadow RAM; any mismatch is softly caught (`FAIL(Gatek)` with exact `M0/W1` or `M1/EV` hex readbacks recorded) and scrubbed back to safe stock before cached DRAM code ever executes.
   - **Round 1 (~2s/profile):** Fast screen across all 48 profiles (`384 KB` burst LFSR + opposite-polarity + byte/word RMW, prime stride, stack push/pop, Cirrus VLB VRAM aperture).
   - **Round 2 (~5.5s/profile):** Medium soak on Round 1 survivors + `64 KB` L2-hit & `512 KB` DRAM bandwidth benchmarks.
   - **Round 3 (~14s/profile):** Deep burn-in verification on Round 2 survivors to catch subtle thermal/refresh/RMW bit flips.
 - **Verbose Live Telemetry & Hotkeys:**
   - Top-right `ALIVE [|] HB:xxxxxxxx` spinner/counter, Row 5 `Live HW:` register + pass/op/val bar, and 6-row live color-coded activity log.
-  - Hotkeys: `[Space]` Pause/Resume · `[S]` View `RESULTS.TXT` · `[L]` View `BOOTLOG.TXT` · `[K]` Skip · `[R]` Reset All · `[Q]` Quit (DOS).
+  - Hotkeys: `[Space]` Pause/Resume · `[S]` View `RESULTS.TXT` · `[L]` View `BOOTLOG.TXT` · `[K]` Skip · `[R]` Wipe & Retest All (including directly from the Complete Screen) · `[Q]` Exit.
 
-### Real-Hardware PB430 L2 Cache Diagnostic Findings (Runs 1 & 2)
+### Definitive Real-Hardware PB430 L2 Cache Findings (Runs 1–6, 20ns & 15ns Tag SRAM)
 
-Running `AUTOTUNE` v1.0 & v1.1 on the physical **PB430** (`4× CY7C199-20PC` Data SRAMs at `U15/U19/U24/U30` + `1× CY7C199-20PC` Tag SRAM at `U35`, `Cache: [ Disabled ]` in BIOS Setup) established:
+Across **6 full real-hardware `AUTOTUNE` runs** on the physical **PB430** (`ACC2168GT` Rev 6 `1Ch=FEh`, `4× CY7C199-20PC` Data SRAMs at `U15/U19/U24/U30`, tested with both **20ns** and **15ns** Tag SRAMs at `U35`, plus top-side diode continuity verification):
 
-1. **Data SRAMs & Address Jumpers Are 100% Healthy:**
-   - `D000h` `EKH` probe returned **`D32 = A55A3CC3/5AA5C33C`** (every bit across `D31..D0` verified) and **`Alias = A17 A18`** (zero aliases on `A2..A16`, exact 128 KB wrap at +128 KB / +256 KB).
-2. **Exact Root Cause Isolated — Dword-0 Cache-Miss Lead-Off Latching Stale SRAM:**
-   - Expected 6-dword gate vector (`H0 M0 W1 M1 WR EV`): `CAFEBABE 11223344 55667788 CAFEBABE 87654321 87654321`
-   - Actual PB430 readback (`04h=35h`, both `1Eh=59h` WT and `1Eh=79h` WB): **`CAFEBABE CAFEBABE 55667788 CAFEBABE 87654321 87654321`** (`FAIL @ #2 M0`).
-   - Because `55667788` only existed in DRAM at `4000:0004` (while SRAM `+0000..0007h` held `{CAFEBABE, FEDCBA98}` from `6000:0000`), Tag SRAM `U35` **did** detect the cache miss on `[4000:0000]` and **did** burst-fill the 16-byte line from DRAM so `W1` (`[4000:0004]`) hit and returned `55667788`—**except Dword 0 (`M0`) latched stale Data SRAM (`CAFEBABE`) instead of DRAM (`11223344`)**.
-   - `AUTOTUNE v1.2` sweeps 45 targeted L2 lead-off/front-end profiles (`01h=92h/90h` 1-WS DRAM read, `1Ah=A4h/84h` front-end `ADS#` delay + pipeline, `04h=25h/21h/31h/33h/3Dh` reversed `b2:1` line-size & non-burst fill, `0Bh` CAS read width & RAS-to-CAS, `12h b7` page-mode RAS-to-CAS, `05h b4=0` non-page DRAM, BIOS `25/40/50 MHz` timing tables, `1Dh/1Eh` tag/bank variants, and `CR0.CD=0` 486 burst fills) to test whether chipset timing can clear the Dword-0 lead-off race without hardware changes.
-3. **R3-Verified Cacheless Winners & Silent `/PW` RMW Catch:**
-   - `ACCTUNE /L1 /R8 /BR4 /AT- /VIO /VM57` passed all 3 rounds cleanly (`105.8%` memory score, zero errors).
-   - Profiles combining `/PW` with `0T` DRAM precharge (`0Bh=05h`) passed Round 1/2 benchmarks but **failed Round 3 Subtest 2** (384 KB byte/word Read-Modify-Write LFSR verification), directly confirming why `/PW` corrupts Windows 95 Registry pages in RAM.
+1. **Data SRAMs, `A2–A16` Jumpers (`J30–J33`), and `U35` Socket Continuity Are 100% Intact:**
+   - `D000h` `EKH` probe returned **`D32 = A55A3CC3/5AA5C33C`** across all 32 data bits and **`Alias = A17 A18`** (exact 128 KB wrap, zero `A2–A16` aliases); `U35` socket diode-drop checks confirmed `CE#=0.00V` and `0.43V` continuity on all address/tag/control pins.
+2. **Why Enabling External L2 on the PB430 Fails (Firmware Bug + Chipset `TWE#` & Burst Defects):**
+   - **PB430 BIOS `04h` Line-Size Bug (`F000:9267`):** Per `acc2046.pdf` p.26, `04h` bits `2:1` encode `00`/`10` = **32-bit (4B)**, `01` = **64-bit (8B)** (`23h/33h`), and **`11` = 128-bit (16B)** (`17h/27h/37h`). Packard Bell's BIOS programmed `04h = 14h->15h` (`b4=1` 4-beat DRAM burst paired with `b2:1=10` 32-bit line size!).
+   - **Non-Burst (`04h = 23h` / `27h`, `b4=0`) Proves `U35` Tag Hardware Works When Given Extra Cycle Time, But Reverses `TGLA3:2`:** With `04h = 27h` (`128b` non-burst WT), **100% of tag checks passed** (`H0=CAFEBABE`, `M1=CAFEBABE`, `WR=87654321`, `EV=87654321`), proving `U35` latches tags cleanly on slower non-burst cycles—but `b4=0` reverses ACC2168's `TGLA3:2` burst counter (`M0/W1` read `+0Ch/+08h` = `DDEEFF00/99AABBCC`), so `b4=1` (DRAM Burst) is mandatory for word ordering.
+   - **Burst (`04h = 33h` / `37h`, `b4=1`) Violates `U35` `TWE#` Pulse Width Even at 15ns:** With `b4=1`, word order is exact (`11223344/55667788`), but ACC2168's burst-end `TWE#` strobe drops ~90% of tag updates even with a **15ns** Tag SRAM across `25/33/40/50 MHz` timing tables (`Gate#4: M1=11223344`, intermittently latching ~10% of cycles into `Gate#6: M1=CAFEBABE`).
+   - **486 Cache Burst (`04h b3=1`: `3Dh`/`3Bh`/`3Fh`) & L2+`/PW` (`B3h`) Hard-Lock the Bus:** Every profile enabling `04h b3=1` or L2+`/PW` hard-locked (`LOCKED@R1`, recovered automatically on Reset)—explaining why PB430 shipped without L2 and why *The Retro Web* notes PB430 L2 degrades performance even when populated.
+3. **Proven R3-Verified Daily-Driver Setup (Cacheless L1 + `ACCTUNE`, 6/6 Runs Clean):**
+   - `ACCTUNE /L1 /R8 /BR4 /AT- /VIO /VM57` (or conservative `/L1 /R4 /BR4 /W0 /VIO /VM57`) passed all 3 burn-in rounds in **6 out of 6 hardware runs** (`105.8%` / `26.5 MB/s`, Windows 95 + MS-DOS safe).
+   - Profiles combining `/PW` with `0T` DRAM precharge (`0Bh=05h`) or `/R8 /BR4` tripped RMW bit errors in Subtest 2 (`FAIL@R3(S2)`), confirming why `/PW` must remain OFF for Windows 95 (and reserved for pure MS-DOS games via `ACCTUNE /L1 /PW /R4` in `DOSSTART.BAT`).
 
 ### Recommended `AUTOEXEC.BAT` Profiles
 
@@ -193,7 +194,7 @@ Accessed via index port `0F2h` and data port `0F3h` (verified against the ACC Mi
 | `04h` | `6` | Enable 486 Memory Write 0-WS (`1` = 0-WS, `0` = standard; BIOS L2 table uses `0`) |
 | `04h` | `5` | External L2 Cache Wait States (`1` = 1-WS `/CW1` for 20 ns SRAM, `0` = 0-WS `/CW0` for 15 ns) |
 | `04h` | `4:3` | `b4` = DRAM Burst Mode (`1` = burst), `b3` = 486 Cache Burst Mode (`/CB+`) |
-| `04h` | `2:1` | L2 Line Size (**reversed bit order:** `b2`=bit 0, `b1`=bit 1 -> `00`=4B `21h`, `01`=8B `23h/33h`, `10`=16B `25h/35h`) |
+| `04h` | `2:1` | L2 Line Size (`acc2046` p.26: `b2:1 = 00` or `10` = 32-bit/4B `21h/35h`, `01` = 64-bit/8B `23h/33h`, `11` = **128-bit/16B `17h/27h/37h`**) |
 | `04h` | `0` | External L2 Cache Enable (`1` = ON `/L2`, `0` = OFF `/L2-`) |
 | `05h` | `4` | Page Mode DRAM Enable (`1` = Page Mode stock, `0` = Non-Page Mode) |
 | `05h` | `1:0` | DRAM Refresh divisor (`00` = `/2` stock, `01` = `/4`, `10` = `/8`, `11` = `/16` exp.) |
@@ -238,9 +239,9 @@ Accessed via Sequencer ports `3C4h`/`3C5h` with `SR06 = 12h` unlocked (left unlo
 On Windows with **zero external dependencies** (uses built-in PowerShell/C# 16/32-bit x86 assemblers, FAT12 1.44 MB image packer, and full-system hardware/SRAM/fault-injection simulators):
 
 ```powershell
-.\build.ps1           # Builds ACCTUNE.COM (6,982 B) + runs 59-case emulation test suite
-.\build_autotune.ps1  # Builds boot.asm + AUTOTUNE.COM (16,148 B) + pristine AUTOTUNE.IMG (1.44 MB)
-.\test_autotune.ps1   # Simulates all 3 progressive rounds, Dword-0 L2 fault, & RESET recovery
+.\build.ps1           # Builds ACCTUNE.COM (6,997 B) + runs 60-case emulation test suite
+.\build_autotune.ps1  # Builds boot.asm + AUTOTUNE.COM (16,344 B) + pristine AUTOTUNE.IMG (1.44 MB)
+.\test_autotune.ps1   # Simulates all 3 rounds, lockup RESET recovery, [R]=Retest All, & FAT12 self-heal
 ```
 
 Or assemble `ACCTUNE.COM` directly with [NASM](https://www.nasm.us/):
@@ -252,9 +253,9 @@ nasm -f bin acctune.asm -o ACCTUNE.COM
 Expected SHA-256 checksums:
 
 ```text
-DF22251304B63CA78DA39D1B6B1681C67A0D77B95BF6B4BA07E53C5469E9DBC3  ACCTUNE.COM  (6,982 bytes)
-8F284206CE11271EDDC0B8544E8EE3F1AD0E182DCF86D74B766573DFB7FFABDC  AUTOTUNE.COM (16,148 bytes)
-B137AE3B50693E2C69F8A52B28041F39DFB157FBBB46E6221CEADE3944A5414D  AUTOTUNE.IMG (1,474,560 bytes)
+87AC46BD5F0EC41AE1DD5F257DF9D85CBF2CEB629B56C2234848ABE75BB94972  ACCTUNE.COM  (6,997 bytes)
+7112CCDC4F2059E784F9A1711C683A5295E3AFE6D95D675C37643F0A446701D3  AUTOTUNE.COM (16,344 bytes)
+9C6BA1E4D51AB50BD6DABCEAA91DDA2DB04CD42D7E510D5C4025B8AF29742D30  AUTOTUNE.IMG (1,474,560 bytes)
 ```
 
 ## License

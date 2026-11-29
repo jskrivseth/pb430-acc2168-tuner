@@ -990,7 +990,7 @@ $ptLen = $autoRes.Symbols['prof_table_end'] - $autoRes.Symbols['prof_table']
 Write-Host "Assembled boot.bin ($($bootRes.Bytes.Length) B) and AUTOTUNE.COM ($autoRawLen B; sh_code=$shLen B, prof_table=$ptLen B)"
 if ($shLen -gt 0x300) { throw "sh_code ($shLen B) exceeds 0x300 slot!" }
 if ($ptLen -ne (48 * 64)) { throw "prof_table ($ptLen B) != 3072 (check 64-byte profile row alignment)!" }
-if ((0x100 + $autoRawLen) -gt 0x4500) { throw "AUTOTUNE.COM ($autoRawLen B) overlaps STATE_BUF at 0x4600!" }
+if ((0x100 + $autoRawLen) -gt 0x4100) { throw "AUTOTUNE.COM ($autoRawLen B) overlaps PRISTINE_FAT0 at 0x4100!" }
 
 $autoComPath = Join-Path $root 'AUTOTUNE.COM'
 [System.IO.File]::WriteAllBytes($autoComPath, $autoRes.Bytes)
@@ -1027,7 +1027,8 @@ HOW TO USE ON THE PACKARD BELL PB430:
    Before touching any register, AUTOTUNE already flushed the pending profile
    to AUTOTUNE.STA + RESULTS.TXT + BOOTLOG.TXT and waited 550 ms. On reboot it
    marks that profile LOCKED, auto-skips child variants, and continues!
-4. Keys: [Space]=Pause  [S]=RESULTS.TXT  [L]=BOOTLOG.TXT  [K]=Skip  [R]=Reset All
+4. Keys: [Space]=Pause  [S]=RESULTS.TXT  [L]=BOOTLOG.TXT  [K]=Skip  [R]=Retest All
+   (From the Complete Screen, press [R] then [Y] anytime to wipe & retest all!)
 "@ -replace "`r?`n", "`r`n"
 $readmeBytes = [System.Text.Encoding]::ASCII.GetBytes($readmeFloppy)
 
@@ -1045,6 +1046,11 @@ Write-Host ("FAT12 LBA Map: " + (($lbaMap.GetEnumerator() | ForEach-Object { "$(
 if ($lbaMap['AUTOTUNE.COM'] -ne 33 -or $lbaMap['AUTOTUNE.STA'] -ne 67 -or $lbaMap['RESULTS.TXT'] -ne 69 -or $lbaMap['BOOTLOG.TXT'] -ne 93) {
     throw "FAT12 LBA mismatch! Expected AUTOTUNE.COM=33, AUTOTUNE.STA=67, RESULTS.TXT=69, BOOTLOG.TXT=93"
 }
+
+# Stamp pristine FAT1 sector 0 (LBA 1) and Root Dir sector 0 (LBA 19) into LBA 65 & 66
+# (loaded by boot.asm into 1000:4100h & 1000:4300h) so AUTOTUNE self-heals deleted files!
+[Array]::Copy($pristineImg,  1 * 512, $pristineImg, 65 * 512, 512)
+[Array]::Copy($pristineImg, 19 * 512, $pristineImg, 66 * 512, 512)
 
 $imgPath = Join-Path $root 'AUTOTUNE.IMG'
 [System.IO.File]::WriteAllBytes($imgPath, $pristineImg)

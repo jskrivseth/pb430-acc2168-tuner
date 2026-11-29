@@ -1995,9 +1995,11 @@ flag_tbl:
         db 4, 'CW1-',   0FBh, 0DFh, 00h
         db 3, 'LB4',    0FBh, 0E9h, 02h
         db 4, 'LB4+',   0FBh, 0E9h, 02h
-        db 4, 'LB16',   0FBh, 0E9h, 14h
-        db 5, 'LB16+',  0FBh, 0E9h, 14h
-        db 4, 'LB4-',   0FBh, 0E9h, 14h
+        db 3, 'LB8',    0FBh, 0E9h, 12h
+        db 4, 'LB8+',   0FBh, 0E9h, 12h
+        db 4, 'LB16',   0FBh, 0E9h, 16h
+        db 5, 'LB16+',  0FBh, 0E9h, 16h
+        db 4, 'LB4-',   0FBh, 0E9h, 16h
         db 2, 'CB',     0FBh, 0F7h, 08h
         db 3, 'CB+',    0FBh, 0F7h, 08h
         db 3, 'CB-',    0FBh, 0F7h, 00h

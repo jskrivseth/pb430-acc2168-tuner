@@ -63,7 +63,10 @@ ST_LOCKED       equ 5
 ST_SKIP         equ 6
 ST_GATE_FAIL    equ 7                   ; Caught softly in D000h L2 Gate (DET = G#1..6)
 
-; BSS layout past code/rodata inside 64 KB segment (04600h..0A0FFh)
+; BSS layout past code/rodata inside 64 KB segment (04600h..0C0FFh)
+; (04100h..044FFh in AUTOTUNE.IMG holds pristine FAT0 + ROOT0 sectors for self-heal)
+PRISTINE_FAT0   equ 4100h               ; 512 bytes  (4100h..42FFh, file off 16384)
+PRISTINE_ROOT0  equ 4300h               ; 512 bytes  (4300h..44FFh, file off 16896)
 STATE_BUF       equ 4600h               ; 1024 bytes (4600h..49FFh)
 VERIFY_BUF      equ 4A00h               ; 512 bytes  (4A00h..4BFFh)
 D000_BAK        equ 4C00h               ; 1024 bytes (4C00h..4FFFh)
@@ -241,14 +244,18 @@ d000_ok:
         jne     chk_boot_l
         mov     word [viewer_buf], TXT_BUF
         mov     word [viewer_len], TXT_BYTES
-        call    summary_viewer
+        call    run_mid_viewer
+        cmp     al, 'Q'
+        je      clean_exit
         jmp     main_loop
 chk_boot_l:
         cmp     al, 'L'
         jne     chk_boot_r
         mov     word [viewer_buf], LOG_BUF
         mov     word [viewer_len], LOG_BYTES
-        call    summary_viewer
+        call    run_mid_viewer
+        cmp     al, 'Q'
+        je      clean_exit
         jmp     main_loop
 chk_boot_r:
         cmp     al, 'R'
@@ -409,7 +416,9 @@ ml_run_prof:
         mov     word [viewer_buf], LOG_BUF
         mov     word [viewer_len], LOG_BYTES
 .intr_sum:
-        call    summary_viewer
+        call    run_mid_viewer
+        cmp     al, 'Q'
+        je      clean_exit
         jmp     main_loop
 
 .rec_outcome:
@@ -467,12 +476,16 @@ enter_done_view:
         call    commit_all_to_disk
         mov     word [viewer_buf], TXT_BUF
         mov     word [viewer_len], TXT_BYTES
+.done_loop:
         call    summary_viewer
+        cmp     al, 'Q'
+        je      clean_exit
         cmp     al, 'R'
-        jne     clean_exit
+        jne     .done_loop              ; Esc/Enter stays in Complete Viewer; [R] retests, [Q] exits
         call    confirm_reset_all
         cmp     byte [ST_PHASE], 1
         je      main_loop
+        jmp     .done_loop
 
 clean_exit:
         call    scrub_safe_state
@@ -1005,13 +1018,18 @@ exec_profile_test:
         xor     ah, ah
         call    acc_wr
 
-        ; Select 1Dh from r1e[1:0] (00->7Fh 32K, 11->F8h 256K, else FCh 128K)
+        ; Select 1Dh from r1e[1:0] (00->7Fh 32K, 01->FCh 128K, 10->FEh 64K, 11->F8h 256K)
         mov     dl, [si + 9]
         and     dl, 03h
         mov     ah, 0FCh
         cmp     dl, 00h
-        jne     .chk_1d_256
+        jne     .chk_1d_64
         mov     ah, 7Fh
+        jmp     .w_1d
+.chk_1d_64:
+        cmp     dl, 02h
+        jne     .chk_1d_256
+        mov     ah, 0FEh
         jmp     .w_1d
 .chk_1d_256:
         cmp     dl, 03h
@@ -1883,6 +1901,7 @@ sh_do_diag:
 ; ---- AL=02h: Enable L2 (BL=r04, BH=r1e, CL=r1a_norm, CH=l1gate), 512K Tag Init, & Gate ----
 sh_l2_gate:
         mov     [es:039Ch], cx          ; [039Ch]=r1a_norm, [039Dh]=l1gate
+        mov     [es:039Eh], bx          ; [039Eh]=r04,      [039Fh]=r1e
 
         ; Seed DRAM test vectors while L2 is still OFF
         mov     ax, 4000h
@@ -1897,9 +1916,10 @@ sh_l2_gate:
         mov     dword [0004h], 0FEDCBA98h
         wbinvd
 
-        ; Program 1Eh = BH, 1Ah = (r1a_norm & E7h) | 08h (EKM), 04h = BL
-        mov     al, 1Eh
+        ; Keep 1Eh b5=0 (WT) during EKM 512K tag-init sweep (PB430 BIOS F000:977D)!
         mov     ah, bh
+        and     ah, 0DFh
+        mov     al, 1Eh
         call    sh_wr
         mov     ah, [es:039Ch]
         and     ah, 0E7h
@@ -1910,7 +1930,7 @@ sh_l2_gate:
         mov     ah, bl
         call    sh_wr
 
-        ; Sweep all 512 KB (0000h..7000h) so every tag & line is valid
+        ; Sweep all 512 KB (0000h..7000h) so every tag & line is clean & valid
         cld
         xor     dx, dx
 .sw1:
@@ -1922,7 +1942,10 @@ sh_l2_gate:
         cmp     dx, 8000h
         jb      .sw1
 
-        ; Switch to requested Normal Tag Compare value ([es:039Ch])
+        ; Enable target WT/WB policy (1Eh) and switch 1Ah to Normal Tag Compare!
+        mov     al, 1Eh
+        mov     ah, [es:039Fh]
+        call    sh_wr
         mov     al, 1Ah
         mov     ah, [es:039Ch]
         call    sh_wr
@@ -2119,7 +2142,26 @@ load_or_init_state:
         cmp     byte [is_dos], 1
         je      .dos_load
 
-        ; Raw floppy mode: read 2 sectors at STA_LBA into STATE_BUF and LOG_LBA..+15 into LOG_BUF
+        ; Raw floppy mode: if AUTOTUNE.STA/RESULTS.TXT/BOOTLOG.TXT were deleted in Windows,
+        ; self-heal FAT12 directory + FAT sectors and start a fresh sweep!
+        cmp     byte [PRISTINE_FAT0], 0F0h
+        jne     .rd_raw_sta
+        mov     ax, 19
+        mov     bx, VERIFY_BUF
+        call    raw_read_sec
+        jc      .rd_raw_sta
+        cmp     byte [VERIFY_BUF + 64], 'A'     ; Entry 2: AUTOTUNE.STA
+        jne     .heal_fresh
+        cmp     byte [VERIFY_BUF + 96], 'R'     ; Entry 3: RESULTS.TXT
+        jne     .heal_fresh
+        cmp     byte [VERIFY_BUF + 128], 'B'    ; Entry 4: BOOTLOG.TXT
+        je      .rd_raw_sta
+.heal_fresh:
+        call    restore_fat12_hdrs
+        jmp     .fresh
+
+.rd_raw_sta:
+        ; Read 2 sectors at STA_LBA into STATE_BUF and LOG_LBA.. into LOG_BUF
         mov     ax, STA_LBA
         mov     bx, STATE_BUF
         call    raw_read_sec
@@ -2825,7 +2867,7 @@ build_results_txt:
         call    app_hex8
         mov     al, ' '
         stosb
-        mov     al, [si + 8]            ; r1a_norm
+        mov     al, [si + 9]            ; r1e
         call    app_hex8
         call    app_crlf
 
@@ -3739,14 +3781,18 @@ pause_modal:
         jne     .pm_l
         mov     word [viewer_buf], TXT_BUF
         mov     word [viewer_len], TXT_BYTES
-        call    summary_viewer
+        call    run_mid_viewer
+        cmp     al, 'Q'
+        je      .pm_ret
         jmp     .pm_go
 .pm_l:
         cmp     al, 'L'
         jne     .pm_r
         mov     word [viewer_buf], LOG_BUF
         mov     word [viewer_len], LOG_BYTES
-        call    summary_viewer
+        call    run_mid_viewer
+        cmp     al, 'Q'
+        je      .pm_ret
         jmp     .pm_go
 .pm_r:
         cmp     al, 'R'
@@ -3757,7 +3803,34 @@ pause_modal:
 .pm_ret:
         ret
 
+run_mid_viewer:
+        call    summary_viewer
+        cmp     al, 'R'
+        jne     .rmv_out
+        call    confirm_reset_all
+        xor     al, al
+.rmv_out:
+        ret
+
+restore_fat12_hdrs:
+        cmp     byte [is_dos], 1
+        je      .rf_done
+        cmp     byte [PRISTINE_FAT0], 0F0h
+        jne     .rf_done
+        mov     ax, 1                   ; FAT1 sector 0
+        mov     bx, PRISTINE_FAT0
+        call    raw_write_sec
+        mov     ax, 10                  ; FAT2 sector 0
+        mov     bx, PRISTINE_FAT0
+        call    raw_write_sec
+        mov     ax, 19                  ; Root Dir sector 0
+        mov     bx, PRISTINE_ROOT0
+        call    raw_write_sec
+.rf_done:
+        ret
+
 confirm_reset_all:
+        call    draw_dashboard
         mov     word [cur_step_str], msg_ask_rst
         call    update_step_banner
         xor     ax, ax
@@ -3765,6 +3838,7 @@ confirm_reset_all:
         and     al, 0DFh
         cmp     al, 'Y'
         jne     .cr_no
+        call    restore_fat12_hdrs
         call    init_fresh_state
         call    commit_all_to_disk
 .cr_no:
@@ -4443,19 +4517,28 @@ app_gate_vec_line:
         ret
 
 save_gate_snapshot:
-        ; Always store per-profile M0 ([03A4h]) & W1 ([03A8h]); save first full 6-dword in ST_G1_VEC
+        ; AL = gate return (0 or 1..6). Store M0/W1 if AL<=3, or M1/EV if AL>=4!
         pusha
         push    ds
         push    es
+        mov     cl, al
         movzx   bx, byte [ST_CUR_IDX]
         shl     bx, 2
         mov     ax, 0D000h
         mov     ds, ax
+        cmp     cl, 4
+        jae     .sgs_m1_ev
         mov     eax, [03A4h]
         mov     [cs:ST_ARR_M0 + bx], eax
         mov     eax, [03A8h]
         mov     [cs:ST_ARR_W1 + bx], eax
-
+        jmp     .sgs_g1
+.sgs_m1_ev:
+        mov     eax, [03ACh]
+        mov     [cs:ST_ARR_M0 + bx], eax
+        mov     eax, [03B4h]
+        mov     [cs:ST_ARR_W1 + bx], eax
+.sgs_g1:
         cmp     dword [cs:ST_G1_VEC], 0
         jne     .sgs_out
         mov     ax, cs
@@ -4578,7 +4661,7 @@ msg_dos_done    db 'AUTOTUNE: Hardware restored to safe stock. See RESULTS.TXT f
 msg_halted      db 'PB430 Auto-Tuner stopped safely (stock timings restored). Safe to remove disk or reboot.', 0Dh, 0Ah, 0
 msg_d000_err    db 'ERROR: ACC2168 D000h internal Shadow RAM unavailable.', 0Dh, 0Ah, 0
 
-ui_hdr_title    db 'PB430 / ACC2168GT L2 Lead-Off Timing Sweep v1.2', 0
+ui_hdr_title    db 'PB430 / ACC2168GT True 128b-Line 04=37h Sweep v1.4', 0
 ui_hw_lbl       db 'L2 Probe: ', 0
 ui_boots_lbl    db '   Boots/Resets: ', 0
 ui_lock_msg1    db 'RECOVERED LOCKUP on Profile #', 0
@@ -4590,10 +4673,10 @@ ui_prof_lbl     db '  |  Active: #', 0
 ui_top_hdr      db 'TOP WINNERS:  ID Name                   Score   64K-MBs RAM-MBs Rnd', 0
 ui_win_hdr      db 'ACTIVE SWEEP: ID Name                   Status          Score   64K   RAM', 0
 ui_log_hdr      db 'VERBOSE ACTIVITY LOG (live play-by-play, persisted to A:\BOOTLOG.TXT):', 0
-ui_keys_bar     db '[Space]=Pause  [S]=Results  [L]=BootLog  [K]=Skip  [R]=Reset All  [Q]=Exit', 0
-ui_sum_hdr      db 'RESULTS.TXT VIEWER  ([L]=Switch to BOOTLOG.TXT, Up/Dn/PgUp/PgDn, Esc=Back)', 0
-ui_logv_hdr     db 'BOOTLOG.TXT VIEWER  ([S]=Switch to RESULTS.TXT, Up/Dn/PgUp/PgDn, Esc=Back)', 0
-ui_sum_keys     db '[Up/Dn/PgUp/PgDn]=Scroll  [S]=Results [L]=BootLog  [Enter/Esc]=Back  [Q]=Exit', 0
+ui_keys_bar     db '[Space]=Pause  [S]=Results  [L]=BootLog  [K]=Skip  [R]=Retest All  [Q]=Exit', 0
+ui_sum_hdr      db 'RESULTS.TXT VIEWER  ([R]=Retest All  [L]=BootLog  Up/Dn/PgUp/PgDn  [Q]=Exit)', 0
+ui_logv_hdr     db 'BOOTLOG.TXT VIEWER  ([R]=Retest All  [S]=Results  Up/Dn/PgUp/PgDn  [Q]=Exit)', 0
+ui_sum_keys     db '[R]=Retest All  [Up/Dn/PgUp/PgDn]=Scroll  [S]=Results [L]=BootLog  [Q]=Exit', 0
 
 ui_lhw_pfx      db 'Live HW: 04=', 0
 ui_lhw_05       db ' 05=', 0
@@ -4662,14 +4745,14 @@ rpt_l2p_lbl     db ' L2 Probe: D32=', 0
 rpt_alias_lbl   db '  Alias=', 0
 rpt_breg_lbl    db ' BootRegs(00..1Ch): ', 0
 rpt_g1_lbl      db ' Sample Gate(H0..EV): ', 0
-ev_gm1          db 'L2 Gate fail @#', 0
+ev_gm1          db 'Gate#', 0
 rpt_pending     db 'PENDING', 0
 rpt_inflight1   db ' >>> CURRENTLY TESTING #', 0
 rpt_inflight2   db ' (Round ', 0
 rpt_inflight3   db ') - IF LOG ENDS HERE, THIS PROFILE LOCKED! <<<', 0Dh, 0Ah, 0
 rpt_top_hdr     db ' Rk ID    Score  64K-MBs RAM-MBs  Rnd  Profile Name & Register Summary', 0Dh, 0Ah, 0
 rpt_cmd_pfx     db '        Regs/Desc: ', 0
-rpt_all_hdr     db ' ID Name                   Status           Score/M0:W1 Readback 04 0B 1A', 0Dh, 0Ah, 0
+rpt_all_hdr     db ' ID Name                   Status           Score / Gate Hex   04 0B 1E', 0Dh, 0Ah, 0
 rpt_noscore     db '    ---   ---   ---', 0
 rpt_sp2         db '  ', 0
 s_yes           db 'YES', 0
@@ -4730,55 +4813,53 @@ prof_table:
   db 80h,00h,33h,00h,00h,15h,00h,00h,24h,00h, 'L2 SRAM/Pin/Boot Regs ', 'EKH D32 + Alias + 00..1Ch Dump  '
   db 01h,00h,54h,00h,00h,05h,00h,20h,24h,00h, 'Stock Baseline (L1 ON)', 'ACCTUNE /OFF /L1 (100.0% Ref)   '
   db 09h,00h,54h,00h,00h,05h,00h,23h,24h,00h, 'Cacheless R3 Winner   ', 'ACCTUNE /L1 /R8 /BR4 /AT- /VM57 '
-  ; #03..#08: Group A - True 04h Line-Size & Non-Burst Combinations (acc2046 p.26)
-  db 03h,00h,25h,00h,00h,15h,00h,00h,24h,59h, 'A1: 04=25h 16B NoBstWT', '04=25(1WS,NoBst,16B) 1E=59 WT   '
-  db 03h,00h,25h,00h,00h,15h,00h,00h,24h,79h, 'A2: 04=25h 16B NoBstWB', '04=25(1WS,NoBst,16B) 1E=79 WB   '
-  db 03h,00h,21h,00h,00h,15h,00h,00h,24h,59h, 'A3: 04=21h 4B NoBst WT', '04=21(1WS,NoBst,32b) 1E=59 WT   '
-  db 03h,00h,21h,00h,00h,15h,00h,00h,24h,79h, 'A4: 04=21h 4B NoBst WB', '04=21(1WS,NoBst,32b) 1E=79 WB   '
-  db 03h,00h,31h,00h,00h,15h,00h,00h,24h,79h, 'A5: 04=31h 4B Burst WB', '04=31(1WS,Burst,32b) 1E=79 WB   '
-  db 03h,00h,33h,00h,00h,15h,00h,00h,24h,79h, 'A6: 04=33h 8B POST-Md ', '04=33(1WS,Burst,64b) 1E=79 WB   '
-  ; #09..#14: Group B - 01h DRAM Read Wait State (92h=1WS Rd, 90h=3T RAS+1WS Rd, p.25)
-  db 03h,92h,35h,00h,00h,15h,00h,00h,24h,59h, 'B1: 01h=92h 1WS-Rd WT ', '01=92(1WS DRAM Rd) 04=35 1E=59  '
-  db 03h,92h,35h,00h,00h,15h,00h,00h,24h,79h, 'B2: 01h=92h 1WS-Rd WB ', '01=92(1WS DRAM Rd) 04=35 1E=79  '
-  db 03h,90h,35h,00h,00h,15h,00h,00h,24h,79h, 'B3: 01h=90h ColdPOST  ', '01=90(3T RAS+1WS Rd) 04=35 1E=79'
-  db 03h,92h,25h,00h,00h,15h,00h,00h,24h,79h, 'B4: 01h=92h + 04=25h  ', '01=92 + 04=25(NoBst 16B) 1E=79  '
-  db 03h,92h,21h,00h,00h,15h,00h,00h,24h,79h, 'B5: 01h=92h + 04=21h  ', '01=92 + 04=21(NoBst 4B)  1E=79  '
-  db 03h,92h,3Dh,00h,00h,15h,00h,00h,24h,79h, 'B6: 01h=92h + 486 CB+ ', '01=92 + 04=3D(16B+486CB) 1E=79  '
-  ; #15..#21: Group C - 1Ah Front-End ADS Delay (b7=80h), Pipeline (b5), & MPOL (b2, p.34)
-  db 03h,00h,35h,00h,00h,15h,00h,00h,0A4h,59h,'C1: 1Ah=A4h ADS-Dly WT', '1A=A4(Front ADS Delay) 04=35 WT '
-  db 03h,00h,35h,00h,00h,15h,00h,00h,0A4h,79h,'C2: 1Ah=A4h ADS-Dly WB', '1A=A4(Front ADS Delay) 04=35 WB '
-  db 03h,92h,35h,00h,00h,15h,00h,00h,0A4h,79h,'C3: 1Ah=A4h + 01h=92h ', '1A=A4(ADS Dly)+01=92 04=35 1E=79'
-  db 03h,00h,35h,00h,00h,15h,00h,00h,04h,79h, 'C4: 1Ah=04h Pipe-ON   ', '1A=04(486 Pipeline ON) 04=35 WB '
-  db 03h,00h,35h,00h,00h,15h,00h,00h,84h,79h, 'C5: 1Ah=84h ADS+PipeON', '1A=84(ADS Dly+Pipe ON) 04=35 WB '
-  db 03h,00h,35h,00h,00h,15h,00h,00h,20h,79h, 'C6: 1Ah=20h MPOL=High ', '1A=20(Active-High Match) 04=35  '
-  db 03h,00h,35h,00h,00h,15h,00h,00h,0A0h,79h,'C7: 1Ah=A0h ADS+MPOL0 ', '1A=A0(ADS Dly+MPOL=0) 04=35 WB  '
-  ; #22..#29: Group D - 0Bh CAS Read Width (2T/3T, p.29) & 12h 3T Page RAS-to-CAS (p.33)
-  db 03h,00h,35h,00h,00h,19h,00h,00h,24h,79h, 'D1: 0Bh=19h 2T CAS-Rd ', '0B=19(2T CAS Read) 04=35 1E=79  '
-  db 03h,00h,35h,00h,00h,1Dh,00h,00h,24h,79h, 'D2: 0Bh=1Dh 3T CAS-Rd ', '0B=1D(3T CAS Read) 04=35 1E=79  '
-  db 03h,00h,35h,00h,00h,39h,00h,00h,24h,79h, 'D3: 0Bh=39h 3T R2C+2TR', '0B=39(3T RAS2CAS+2T Rd) 04=35   '
-  db 03h,00h,35h,00h,00h,7Dh,00h,00h,24h,79h, 'D4: 0Bh=7Dh MaxDRAM   ', '0B=7D(3T RP+3T R2C+3T Rd) 04=35 '
-  db 03h,00h,35h,00h,00h,15h,80h,00h,24h,79h, 'D5: 12h|=80h 3T PgR2C ', '12|=80(3T Page RAS2CAS) 04=35   '
-  db 03h,00h,35h,00h,00h,39h,80h,00h,24h,79h, 'D6: 12h|=80h + 0Bh=39h', '12|=80 + 0B=39(2T CASRd) 04=35  '
-  db 03h,90h,35h,00h,00h,7Dh,80h,00h,24h,79h, 'D7: All DRAM Margins  ', '01=90 0B=7D 12|=80 04=35 1E=79  '
-  db 03h,90h,35h,00h,00h,7Dh,80h,00h,0A4h,79h,'D8: All DRAM + ADS Dly', '01=90 0B=7D 12|=80 1A=A4 04=35  '
-  ; #30..#37: Group E - PB430 BIOS 40/50/25 MHz Tables (06h/07h F000:9273) & 18h Read-Ahead
-  db 03h,00h,35h,0B7h,14h,15h,00h,00h,24h,79h,'E1: BIOS 40MHz 06=B7h ', '06=B7 07=14 (PB430 40MHz) 04=35 '
-  db 03h,00h,15h,0B7h,14h,15h,00h,00h,24h,79h,'E2: BIOS 40MHz 0WS 15h', '06=B7 07=14 04=15(0WS) 1E=79    '
-  db 03h,92h,35h,0B7h,14h,39h,80h,00h,0A4h,79h,'E3: 40MHz + FullMargin','06=B7 07=14 01=92 0B=39 1A=A4   '
-  db 03h,00h,35h,12h,18h,15h,00h,00h,24h,79h, 'E4: BIOS 50MHz 06=12h ', '06=12 07=18 (PB430 50MHz) 04=35 '
-  db 03h,92h,35h,12h,18h,39h,00h,00h,0A4h,79h,'E5: 50MHz + 92h + A4h ', '06=12 07=18 01=92 0B=39 1A=A4   '
-  db 03h,00h,35h,23h,18h,15h,00h,00h,24h,79h, 'E6: BIOS 25MHz 06=23h ', '06=23 07=18 (PB430 25MHz) 04=35 '
-  db 03h,00h,35h,00h,00h,15h,00h,20h,24h,79h, 'E7: 18h=20h ReadAhead+', '18=20(DRAM ReadAhead ON) 04=35  '
-  db 03h,92h,35h,00h,00h,39h,00h,20h,0A4h,79h,'E8: RA+ + 92h + A4h   ', '18=20 01=92 0B=39 1A=A4 04=35   '
-  ; #38..#47: Group F - ACC2168 1Eh Bits, 32K/256K Geom, L1-Burst Gate, & Non-Page DRAM
-  db 03h,00h,35h,00h,00h,15h,00h,00h,24h,39h, 'F1: 1Eh=39h (b6=0)    ', '1E=39(clear b6) 04=35 0B=15     '
-  db 03h,00h,35h,00h,00h,15h,00h,00h,24h,69h, 'F2: 1Eh=69h (b4=0)    ', '1E=69(clear b4) 04=35 0B=15     '
-  db 03h,00h,35h,00h,00h,15h,00h,00h,24h,71h, 'F3: 1Eh=71h (b3=0 2Bk)', '1E=71(2-Bank mode?) 04=35 0B=15 '
-  db 03h,00h,35h,00h,00h,15h,00h,00h,24h,0F9h,'F4: 1Eh=F9h (b7=1)    ', '1E=F9(set b7=1) 04=35 0B=15     '
-  db 03h,00h,35h,00h,00h,15h,00h,00h,24h,78h, 'F5: 32K Geom 1D=7F/78 ', '1D=7F 1E=78 (32KB Tag Window)   '
-  db 03h,00h,35h,00h,00h,15h,00h,00h,24h,7Bh, 'F6: 256K Geom 1D=F8/7B', '1D=F8 1E=7B (256KB Tag Window)  '
-  db 23h,00h,35h,00h,00h,15h,00h,00h,24h,79h, 'F7: 486 L1-Burst 35h  ', 'CR0.CD=0 486 KEN# Burst Gate 35h'
-  db 23h,00h,3Dh,00h,00h,15h,00h,00h,24h,79h, 'F8: 486 L1-Burst CB+  ', 'CR0.CD=0 486 KEN# Burst Gate 3Dh'
-  db 43h,92h,35h,00h,00h,19h,00h,00h,24h,79h, 'F9: PageMode-OFF 35h  ', '05h b4=0(Non-Page) 01=92 0B=19  '
-  db 43h,92h,21h,00h,00h,19h,00h,00h,0A4h,79h,'F10:PageOFF+21h+92+A4 ', '05h b4=0 04=21 01=92 0B=19 1A=A4'
+  ; #03..#14: Group A - TRUE 128-Bit (16B) Line 04h=37h (b2:1=11, acc2046 p.26!) Write-Through
+  db 03h,00h,37h,00h,00h,15h,00h,00h,24h,59h, 'A1: 04=37h 128b Bst WT', '04=37(1WS,128b Bst) 1E=59(WT)   '
+  db 03h,93h,37h,33h,18h,15h,00h,00h,24h,59h, 'A2: 04=37h WT + 33MHz ', '04=37 1E=59 06=33/07=18(33MHz)  '
+  db 03h,92h,37h,00h,00h,15h,00h,00h,24h,59h, 'A3: 04=37h WT + 01=92h', '04=37 1E=59 01=92(1WS DRAM Rd)  '
+  db 03h,92h,37h,33h,18h,15h,00h,00h,24h,59h, 'A4: 04=37h WT 33M+92h ', '04=37 1E=59 06=33 07=18 01=92   '
+  db 03h,00h,37h,00h,00h,15h,00h,00h,0A4h,59h,'A5: 04=37h WT + ADSDly', '04=37 1E=59 1A=A4(ADS# Delay)   '
+  db 03h,00h,37h,00h,00h,15h,00h,00h,04h,59h, 'A6: 04=37h WT + PipeON', '04=37 1E=59 1A=04(Pipeline ON)  '
+  db 03h,00h,37h,00h,00h,05h,00h,00h,24h,59h, 'A7: 04=37h WT + PC- 0T', '04=37 1E=59 0B=05(0T Precharge) '
+  db 03h,00h,37h,00h,00h,19h,00h,00h,24h,59h, 'A8: 04=37h WT + 2T Rd ', '04=37 1E=59 0B=19(2T CAS Read)  '
+  db 03h,00h,37h,00h,00h,39h,80h,00h,24h,59h, 'A9: 04=37h WT + 3T R2C', '04=37 1E=59 0B=39 12|=80(3T R2C)'
+  db 03h,00h,37h,00h,00h,15h,00h,20h,24h,59h, 'A10:04=37h WT + RA+   ', '04=37 1E=59 18=20(ReadAhead ON) '
+  db 03h,00h,77h,00h,00h,15h,00h,00h,24h,59h, 'A11:04=77h 128b WT+W0+', '04=77(1WS,128b+W0+) 1E=59(WT)   '
+  db 0Bh,00h,37h,00h,00h,15h,00h,03h,24h,59h, 'A12:04=37h WT + /VM57 ', '04=37 1E=59 /R8 /BR4 /AT- /VM57 '
+  ; #15..#28: Group B - TRUE 128-Bit (16B) Line 04h=37h Write-Back (1Eh=79h) + Speed & Margins
+  db 03h,00h,37h,00h,00h,15h,00h,00h,24h,79h, 'B1: 04=37h 128b Bst WB', '04=37(1WS,128b Bst) 1E=79(WB)   '
+  db 03h,93h,37h,33h,18h,15h,00h,00h,24h,79h, 'B2: 04=37h WB + 33MHz ', '04=37 1E=79 06=33/07=18(33MHz)  '
+  db 03h,92h,37h,00h,00h,15h,00h,00h,24h,79h, 'B3: 04=37h WB + 01=92h', '04=37 1E=79 01=92(1WS DRAM Rd)  '
+  db 03h,92h,37h,33h,18h,15h,00h,00h,24h,79h, 'B4: 04=37h WB 33M+92h ', '04=37 1E=79 06=33 07=18 01=92   '
+  db 03h,00h,37h,00h,00h,15h,00h,00h,0A4h,79h,'B5: 04=37h WB + ADSDly', '04=37 1E=79 1A=A4(ADS# Delay)   '
+  db 03h,00h,37h,00h,00h,15h,00h,00h,04h,79h, 'B6: 04=37h WB + PipeON', '04=37 1E=79 1A=04(Pipeline ON)  '
+  db 03h,00h,37h,00h,00h,16h,00h,00h,24h,79h, 'B7: 04=37h WB 3T CASWr', '04=37 1E=79 0B=16(3T CAS Write) '
+  db 03h,00h,37h,00h,00h,3Bh,00h,00h,24h,79h, 'B8: 04=37h WB 4T CASWr', '04=37 1E=79 0B=3B(3T R2C+4T Wr) '
+  db 03h,50h,37h,00h,00h,7Fh,80h,00h,24h,79h, 'B9: 04=37h WB MaxDRAM ', '04=37 1E=79 01=50 0B=7F 12|=80  '
+  db 03h,00h,37h,23h,18h,16h,00h,00h,24h,79h, 'B10:04=37h WB 25MHzTbl', '04=37 1E=79 06=23(25MHz) 0B=16  '
+  db 03h,00h,37h,00h,00h,15h,00h,20h,24h,79h, 'B11:04=37h WB + RA+   ', '04=37 1E=79 18=20(ReadAhead ON) '
+  db 03h,00h,77h,00h,00h,15h,00h,00h,24h,79h, 'B12:04=77h 128b WB+W0+', '04=77(1WS,128b+W0+) 1E=79(WB)   '
+  db 0Bh,00h,37h,00h,00h,15h,00h,03h,24h,79h, 'B13:04=37h WB + /VM57 ', '04=37 1E=79 /R8 /BR4 /AT- /VM57 '
+  db 0Bh,00h,77h,00h,00h,05h,00h,23h,24h,79h, 'B14:04=77h WB MAX+VM57', '04=77 1E=79 0B=05 /RA+ /VM57    '
+  ; #29..#38: Group C - 04h=27h (Non-Burst 128b), 04h=17h/57h (0-WS 128b!), & 04h=3Fh (128b+486 CB!)
+  db 03h,00h,27h,00h,00h,15h,00h,00h,24h,59h, 'C1: 04=27h 128b NoB WT', '04=27(1WS,128b NoBst) 1E=59(WT) '
+  db 03h,00h,27h,00h,00h,15h,00h,00h,24h,79h, 'C2: 04=27h 128b NoB WB', '04=27(1WS,128b NoBst) 1E=79(WB) '
+  db 03h,92h,27h,33h,18h,15h,00h,00h,24h,59h, 'C3: 04=27h WT 33M+92h ', '04=27 1E=59 06=33 07=18 01=92   '
+  db 03h,00h,17h,00h,00h,15h,00h,00h,24h,59h, 'C4: 04=17h 0WS 128b WT', '04=17(0WS,128b Bst) 1E=59(WT)   '
+  db 03h,00h,17h,00h,00h,15h,00h,00h,24h,79h, 'C5: 04=17h 0WS 128b WB', '04=17(0WS,128b Bst) 1E=79(WB)   '
+  db 03h,93h,17h,33h,18h,15h,00h,00h,24h,59h, 'C6: 04=17h 0WS WT 33M ', '04=17 1E=59 06=33/07=18(33MHz)  '
+  db 03h,93h,17h,33h,18h,16h,00h,00h,24h,79h, 'C7: 04=17h 0WS WB 33M ', '04=17 1E=79 06=33 0B=16         '
+  db 0Bh,00h,57h,00h,00h,15h,00h,03h,24h,59h, 'C8: 04=57h 0WS+W0+WT  ', '04=57(0WS+W0+,128b) 1E=59 /VM57 '
+  db 0Bh,00h,57h,00h,00h,15h,00h,03h,24h,79h, 'C9: 04=57h 0WS+W0+WB  ', '04=57(0WS+W0+,128b) 1E=79 /VM57 '
+  db 03h,00h,3Fh,00h,00h,15h,00h,00h,24h,59h, 'C10:04=3Fh 128b+CB+ WT', '04=3F(1WS,128b+486 CB!) 1E=59   '
+  ; #39..#47: Group D - 04h=3Fh WB, L1-Burst Gate on 37h/3Fh, 1Eh/Geom Variants, & Non-Page DRAM
+  db 03h,00h,3Fh,00h,00h,15h,00h,00h,24h,79h, 'D1: 04=3Fh 128b+CB+ WB', '04=3F(1WS,128b+486 CB!) 1E=79   '
+  db 23h,00h,37h,00h,00h,15h,00h,00h,24h,59h, 'D2: L1-Burst 04=37h WT', 'CR0.CD=0 L1+L2 Gate 04=37 WT    '
+  db 23h,00h,37h,00h,00h,15h,00h,00h,24h,79h, 'D3: L1-Burst 04=37h WB', 'CR0.CD=0 L1+L2 Gate 04=37 WB    '
+  db 23h,00h,3Fh,00h,00h,15h,00h,00h,24h,79h, 'D4: L1-Burst 04=3Fh WB', 'CR0.CD=0 L1+L2 Gate 04=3F(CB+)  '
+  db 03h,00h,37h,00h,00h,15h,00h,00h,24h,19h, 'D5: 04=37h WT 1Eh=19h ', '04=37 1E=19(b6=0 WT) 0B=15      '
+  db 03h,00h,37h,00h,00h,15h,00h,00h,24h,0D9h,'D6: 04=37h WT 1Eh=D9h ', '04=37 1E=D9(b7=1 WT) 0B=15      '
+  db 03h,00h,37h,00h,00h,15h,00h,00h,24h,58h, 'D7: 32K Geom 04=37h WT', '1D=7F 1E=58(32K WT) 04=37(128b) '
+  db 03h,00h,37h,00h,00h,15h,00h,00h,24h,7Bh, 'D8: 256K Geom 04=37hWB', '1D=F8 1E=7B(256K WB) 04=37(128b)'
+  db 43h,92h,37h,00h,00h,19h,00h,00h,24h,59h, 'D9: PageOFF 04=37h WT ', '05h b4=0(Non-Page) 04=37 WT     '
 prof_table_end:

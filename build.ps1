@@ -1215,15 +1215,20 @@ if (-not $rDiagNoVram.Safe -or $rDiagNoVram.Rc -ne 4 -or $hwRegs[0x02] -ne 0x99 
 }
 $vramUnmapped = $false
 
-# 17. /LB4 (4-byte non-burst line: 04h=23h) and /LB16 /CB+ (16-byte burst + 486 cache burst: 04h=3Dh)
+# 17. /LB4 (04h=23h), /LB8 (8B burst: 04h=33h), and /LB16 /CB+ (true 16B 128-bit burst + 486 CB: 04h=3Fh)
 $rLb4 = Run-Emu " /l1 /l2 /cw1 /wt /lb4 /w0- /pc+ /ra-"
 $testCount++
 if (-not $rLb4.Safe -or $rLb4.Rc -ne 0 -or $hwRegs[0x04] -ne 0x23 -or $rLb4.Sweeps -ne 1) {
     throw ("/lb4 failed: 04={0:X2}" -f $hwRegs[0x04])
 }
+$rLb8 = Run-Emu " /lb8"
+$testCount++
+if (-not $rLb8.Safe -or $rLb8.Rc -ne 0 -or $hwRegs[0x04] -ne 0x33 -or $rLb8.Sweeps -ne 2) {
+    throw ("/lb8 failed: 04={0:X2}" -f $hwRegs[0x04])
+}
 $rLb16 = Run-Emu " /lb16 /cb+"
 $testCount++
-if (-not $rLb16.Safe -or $rLb16.Rc -ne 0 -or $hwRegs[0x04] -ne 0x3D -or $rLb16.Sweeps -ne 2) {
+if (-not $rLb16.Safe -or $rLb16.Rc -ne 0 -or $hwRegs[0x04] -ne 0x3F -or $rLb16.Sweeps -ne 2) {
     throw ("/lb16 /cb+ live transition failed: 04={0:X2} sweeps={1}" -f $hwRegs[0x04], $rLb16.Sweeps)
 }
 
