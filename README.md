@@ -1,6 +1,6 @@
 # pb430-acc2168-tuner (`ACCTUNE.COM` & `AUTOTUNE.IMG`)
 
-A pure 16-bit MS-DOS opt-in chipset, CPU L1 / External L2 cache, and Cirrus VLB VGA diagnostic & tuner (`ACCTUNE.COM`, 6,997 bytes) plus a **reset-proof, self-booting 1.44 MB FAT12 progressive auto-tuner floppy** (`AUTOTUNE.IMG` / `AUTOTUNE.COM` v1.4) for **ACC Micro 2046 / 2168 / 2168GT** 486 motherboards, developed and real-hardware tested across 6 progressive sweeps on a **Packard Bell PB430** (Legend Elite 2038).
+A pure 16-bit MS-DOS opt-in chipset, CPU L1 / External L2 cache, and Cirrus VLB VGA diagnostic & tuner (`ACCTUNE.COM`, 7,564 bytes) plus a **reset-proof, self-booting 1.44 MB FAT12 progressive auto-tuner floppy** (`AUTOTUNE.IMG` / `AUTOTUNE.COM` v1.4) for **ACC Micro 2046 / 2168 / 2168GT** 486 motherboards, developed and real-hardware tested across 6 progressive sweeps on a **Packard Bell PB430** (Legend Elite 2038).
 
 Running `ACCTUNE` with **no arguments** is completely **read-only**: it prints the live ACC2168 register values (`04h`, `05h`, `0Bh`, `18h`, `19h`, `1Ah`, `1Dh`, `1Eh`), decoded DRAM & L1/L2 cache state, and usage help without modifying hardware (and without touching VGA ports unless a Cirrus VGA flag is requested). Every tweak is strictly opt-in, combinable, and reversible.
 
@@ -16,7 +16,10 @@ ACCTUNE /CW1  | /CW0        Ext L2 Wait States: 1-WS (20ns SRAM) / 0-WS (15ns SR
 ACCTUNE /LB4 | /LB8 | /LB16 Ext L2 non-burst (23h), 8B burst (33h), or true 16B burst (37h)
 ACCTUNE /CB+  | /CB-        Ext L2 486 Cache Burst ON/OFF (04h b3)
 ACCTUNE /PC+  | /PC-        DRAM Precharge +1T (0Bh=15h BIOS L2 std) / 0T (05h)
-ACCTUNE /RA+  | /RA-        DRAM Read-Ahead ON/OFF (18h b5; BIOS L2 uses /RA-)
+ACCTUNE /RA+  | /RA-        DRAM 0T Read Sample / Read-Ahead ON/OFF (18h b5; +5 SpeedSys!)
+ACCTUNE /ISA8 | /ISA11      AT/ISA Bus 8.33 MHz (/4, /B33) | 11.1 MHz (/3) | /ISA6 (06h/07h)
+ACCTUNE /PIPE+| /PIPE-      Front-End Address Pipeline ON/OFF (1Ah b5; 0=ON, 1=OFF)
+ACCTUNE /FDMA+| /FDMA-      Fast CPU-Clocked DMA ON/OFF (1Ah b0; 1=CPU, 0=AT bus)
 ACCTUNE /PW+  | /PW-        Posted Write ON/OFF (04h b7)
 ACCTUNE /W0+  | /W0-        486 0-WS Mem Write ON/OFF (04h b6; BIOS L2 uses /W0-)
 ACCTUNE /R2|/R4|/R8|/R16    DRAM Refresh divisor (05h b1:0; /R=/R4, /R-=/R2)
@@ -239,7 +242,7 @@ Accessed via Sequencer ports `3C4h`/`3C5h` with `SR06 = 12h` unlocked (left unlo
 On Windows with **zero external dependencies** (uses built-in PowerShell/C# 16/32-bit x86 assemblers, FAT12 1.44 MB image packer, and full-system hardware/SRAM/fault-injection simulators):
 
 ```powershell
-.\build.ps1           # Builds ACCTUNE.COM (6,997 B) + runs 60-case emulation test suite
+.\build.ps1           # Builds ACCTUNE.COM (7,564 B) + runs 65-case emulation test suite
 .\build_autotune.ps1  # Builds boot.asm + AUTOTUNE.COM (16,344 B) + pristine AUTOTUNE.IMG (1.44 MB)
 .\test_autotune.ps1   # Simulates all 3 rounds, lockup RESET recovery, [R]=Retest All, & FAT12 self-heal
 ```
@@ -253,9 +256,9 @@ nasm -f bin acctune.asm -o ACCTUNE.COM
 Expected SHA-256 checksums:
 
 ```text
-87AC46BD5F0EC41AE1DD5F257DF9D85CBF2CEB629B56C2234848ABE75BB94972  ACCTUNE.COM  (6,997 bytes)
+722AC9382E664977F3BF396AD4EC51F590331377563F96A8E2DC99AF809004B7  ACCTUNE.COM  (7,564 bytes)
 7112CCDC4F2059E784F9A1711C683A5295E3AFE6D95D675C37643F0A446701D3  AUTOTUNE.COM (16,344 bytes)
-9C6BA1E4D51AB50BD6DABCEAA91DDA2DB04CD42D7E510D5C4025B8AF29742D30  AUTOTUNE.IMG (1,474,560 bytes)
+FFA3BFC3ED2660646CCFE85EFF54C86AE747567C6AD9A88A56C626BE1DAD6779  AUTOTUNE.IMG (1,474,560 bytes)
 ```
 
 ## License

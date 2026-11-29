@@ -1232,6 +1232,36 @@ if (-not $rLb16.Safe -or $rLb16.Rc -ne 0 -or $hwRegs[0x04] -ne 0x3F -or $rLb16.S
     throw ("/lb16 /cb+ live transition failed: 04={0:X2} sweeps={1}" -f $hwRegs[0x04], $rLb16.Sweeps)
 }
 
+# 18. /ISA8 (/B33), /ISA11, /ISA6 (/ISA-), /PIPE (/PIPE-), and /FDMA (/FDMA-) on Am5x86-133 POST state
+$null = Run-Emu " /l2-"
+$hwRegs[0x06] = 0xB7; $hwRegs[0x07] = 0xF4; $hwRegs[0x1A] = 0x24
+$rBootBus = Run-Emu ""
+$testCount++
+if (-not $rBootBus.Safe -or -not $rBootBus.Out.Contains("Bus:   06=B7 07=F4 ISA=/5(6.7M) PIPE=OFF FDMA=AT")) {
+    throw "Unexpected cold-boot Bus line: $($rBootBus.Out)"
+}
+$hwRegs[0x1A] = 0x2C # Also verify /pipe scrubs stale POST EKM bit (2Ch -> 05h with /fdma)!
+$rIsa8 = Run-Emu " /isa8 /pipe /fdma"
+$testCount++
+if (-not $rIsa8.Safe -or $rIsa8.Rc -ne 0 -or $hwRegs[0x06] -ne 0x33 -or $hwRegs[0x07] -ne 0xF8 -or $hwRegs[0x1A] -ne 0x05 -or -not $rIsa8.Out.Contains("Bus:   06=33 07=F8 ISA=/4(8.3M) PIPE=ON FDMA=CPU")) {
+    throw ("/isa8 /pipe /fdma failed: 06={0:X2} 07={1:X2} 1A={2:X2}`n{3}" -f $hwRegs[0x06], $hwRegs[0x07], $hwRegs[0x1A], $rIsa8.Out)
+}
+$rIsa11 = Run-Emu " /isa11 /fdma-"
+$testCount++
+if (-not $rIsa11.Safe -or $rIsa11.Rc -ne 0 -or $hwRegs[0x06] -ne 0x13 -or $hwRegs[0x07] -ne 0xF8 -or $hwRegs[0x1A] -ne 0x04 -or -not $rIsa11.Out.Contains("Bus:   06=13 07=F8 ISA=/3(11M) PIPE=ON FDMA=AT")) {
+    throw ("/isa11 /fdma- failed: 06={0:X2} 07={1:X2} 1A={2:X2}" -f $hwRegs[0x06], $hwRegs[0x07], $hwRegs[0x1A])
+}
+$rIsa6 = Run-Emu " /isa- /pipe-"
+$testCount++
+if (-not $rIsa6.Safe -or $rIsa6.Rc -ne 0 -or $hwRegs[0x06] -ne 0xB7 -or $hwRegs[0x07] -ne 0xF4 -or $hwRegs[0x1A] -ne 0x24 -or -not $rIsa6.Out.Contains("Bus:   06=B7 07=F4 ISA=/5(6.7M) PIPE=OFF FDMA=AT")) {
+    throw ("/isa- /pipe- failed: 06={0:X2} 07={1:X2} 1A={2:X2}" -f $hwRegs[0x06], $hwRegs[0x07], $hwRegs[0x1A])
+}
+$rB33 = Run-Emu " /b33"
+$testCount++
+if (-not $rB33.Safe -or $rB33.Rc -ne 0 -or $hwRegs[0x06] -ne 0x33 -or $hwRegs[0x07] -ne 0xF8) {
+    throw "/b33 alias failed"
+}
+
 $hash = (Get-FileHash $outPath -Algorithm SHA256).Hash
 Write-Host "Built $outPath ($($bytes.Length) bytes), $testCount/$testCount emulation tests passed!"
 Write-Host "SHA256: $hash"

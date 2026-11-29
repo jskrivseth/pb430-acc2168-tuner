@@ -371,6 +371,10 @@ mf_cmp:
         mov     bh, [si+1]          ; keep_mask
         mov     bl, [si+2]          ; set_bits
 
+        cmp     al, 0F6h
+        jne     mf_chk_f7
+        jmp     mf_isa
+mf_chk_f7:
         cmp     al, 0F7h
         je      mf_diag
         cmp     al, 0F8h
@@ -392,7 +396,7 @@ mf_cmp:
         jmp     mf_off
 
 mf_not_off:
-        cmp     al, 5
+        cmp     al, 8
         jb      mf_stage
         mov     byte [want_vga], 1
 mf_stage:
@@ -493,11 +497,11 @@ mf_off:
         mov     bh, 0ECh
         mov     bl, 00h
         call    stage_slot
-        mov     al, 5
+        mov     al, 8
         mov     bh, 3Fh
         mov     bl, 0C0h
         call    stage_slot
-        mov     al, 6
+        mov     al, 9
         mov     bh, 0C0h
         mov     bl, 1Ch
         call    stage_slot
@@ -505,8 +509,22 @@ mf_off:
         mov     al, 1
         ret
 
+mf_isa:
+        ; BH = 06h value (33h=/4 8.3MHz, 13h=/3 11.1MHz, B7h=/5 6.7MHz), BL = 07h low 5 bits
+        push    bx
+        mov     al, 5
+        mov     bl, bh
+        xor     bh, bh
+        call    stage_slot
+        pop     bx
+        mov     al, 6
+        mov     bh, 0E0h
+        call    stage_slot
+        mov     al, 1
+        ret
+
 ; ---- stage_slot: update pend_tbl[AL] with keep=BH, bits=BL ----
-; Slots 0..4 are ACC2168 regs; slots 5..6 are Cirrus VGA regs (vga_tbl).
+; Slots 0..7 are ACC2168 regs; slots 8..9 are Cirrus VGA regs (vga_tbl).
 stage_slot:
         mov     di, pend_tbl
         xor     ah, ah
@@ -521,7 +539,7 @@ stage_slot:
         and     al, bh
         or      al, bl
         mov     [di+2], al
-        cmp     cl, 5
+        cmp     cl, 8
         jae     ss_vga
         mov     byte [has_chg], 1
         ret
@@ -534,7 +552,7 @@ apply_pend_acc:
         cmp     byte [has_chg], 0
         je      apa_done
         mov     si, pend_tbl
-        mov     cx, 5
+        mov     cx, 8
 apa_loop:
         mov     al, [si]            ; reg index
         mov     bh, [si+1]          ; AND mask
@@ -932,6 +950,12 @@ print_status:
         mov     al, 05h
         call    acc_read
         mov     [cur_05], al
+        mov     al, 06h
+        call    acc_read
+        mov     [cur_06], al
+        mov     al, 07h
+        call    acc_read
+        mov     [cur_07], al
         mov     al, 0Bh
         call    acc_read
         mov     [cur_0b], al
@@ -1151,6 +1175,49 @@ ps_pc_out:
         jz      ps_ra_out
         mov     dx, s_on
 ps_ra_out:
+        call    print_str
+
+        ; Line 4: Bus:   06=XX 07=XX ISA=... PIPE=ON/OFF FDMA=CPU/AT
+        mov     dx, s_bus
+        call    print_str
+        mov     al, [cur_06]
+        call    print_hex
+        mov     dx, s_b07
+        call    print_str
+        mov     al, [cur_07]
+        call    print_hex
+        mov     dx, s_isa
+        call    print_str
+        mov     al, [cur_06]
+        mov     dx, s_isa4
+        cmp     al, 33h
+        je      ps_isa_out
+        mov     dx, s_isa3
+        cmp     al, 13h
+        je      ps_isa_out
+        mov     dx, s_isa5
+        cmp     al, 0B7h
+        je      ps_isa_out
+        mov     dx, s_std
+ps_isa_out:
+        call    print_str
+
+        mov     dx, s_pipe
+        call    print_str
+        mov     dx, s_on
+        test    byte [cur_1a], 20h
+        jz      ps_pipe_out
+        mov     dx, s_off
+ps_pipe_out:
+        call    print_str
+
+        mov     dx, s_fdma
+        call    print_str
+        mov     dx, s_atbus
+        test    byte [cur_1a], 01h
+        jz      ps_fdma_out
+        mov     dx, s_cpu
+ps_fdma_out:
         call    print_str
 
         mov     dx, s_crlf
@@ -2042,22 +2109,41 @@ flag_tbl:
         db 3, 'BR6',   0FDh, 02h,  05h
         db 3, 'BR7',   0FDh, 02h,  06h
         db 3, 'BR8',   0FDh, 02h,  07h
+        db 3, 'ISA',   0F6h, 33h,  18h
+        db 4, 'ISA+',  0F6h, 33h,  18h
+        db 4, 'ISA8',  0F6h, 33h,  18h
+        db 5, 'ISA8+', 0F6h, 33h,  18h
+        db 3, 'B33',   0F6h, 33h,  18h
+        db 4, 'B33+',  0F6h, 33h,  18h
+        db 5, 'ISA11', 0F6h, 13h,  18h
+        db 6, 'ISA11+',0F6h, 13h,  18h
+        db 4, 'ISA6',  0F6h, 0B7h, 14h
+        db 4, 'ISA-',  0F6h, 0B7h, 14h
+        db 5, 'ISA8-', 0F6h, 0B7h, 14h
+        db 6, 'ISA11-',0F6h, 0B7h, 14h
+        db 3, 'B40',   0F6h, 0B7h, 14h
+        db 4, 'PIPE',  7,    0C7h, 00h
+        db 5, 'PIPE+', 7,    0C7h, 00h
+        db 5, 'PIPE-', 7,    0DFh, 20h
+        db 4, 'FDMA',  7,    0FEh, 01h
+        db 5, 'FDMA+', 7,    0FEh, 01h
+        db 5, 'FDMA-', 7,    0FEh, 00h
         db 1, 'V',     0FCh, 0FFh, 00h
         db 3, 'VGA',   0FCh, 0FFh, 00h
-        db 3, 'VIO',   5,    3Fh,  00h
-        db 4, 'VIO+',  5,    3Fh,  00h
-        db 4, 'VIO-',  5,    3Fh,  0C0h
-        db 2, 'VM',    6,    0C0h, 1Eh
-        db 3, 'VM+',   6,    0C0h, 1Eh
-        db 3, 'VM-',   6,    0C0h, 1Ch
-        db 4, 'VM50',  6,    0C0h, 1Ch
-        db 4, 'VM54',  6,    0C0h, 1Eh
-        db 4, 'VM55',  6,    0C0h, 1Fh
-        db 4, 'VM57',  6,    0C0h, 20h
-        db 4, 'VM59',  6,    0C0h, 21h
-        db 4, 'VM61',  6,    0C0h, 22h
-        db 4, 'VM63',  6,    0C0h, 23h
-        db 4, 'VM64',  6,    0C0h, 24h
+        db 3, 'VIO',   8,    3Fh,  00h
+        db 4, 'VIO+',  8,    3Fh,  00h
+        db 4, 'VIO-',  8,    3Fh,  0C0h
+        db 2, 'VM',    9,    0C0h, 1Eh
+        db 3, 'VM+',   9,    0C0h, 1Eh
+        db 3, 'VM-',   9,    0C0h, 1Ch
+        db 4, 'VM50',  9,    0C0h, 1Ch
+        db 4, 'VM54',  9,    0C0h, 1Eh
+        db 4, 'VM55',  9,    0C0h, 1Fh
+        db 4, 'VM57',  9,    0C0h, 20h
+        db 4, 'VM59',  9,    0C0h, 21h
+        db 4, 'VM61',  9,    0C0h, 22h
+        db 4, 'VM63',  9,    0C0h, 23h
+        db 4, 'VM64',  9,    0C0h, 24h
         db 0
 
 ; Pending RMW slots: (reg_index, and_mask, or_bits) -- 19h written before 18h
@@ -2067,7 +2153,10 @@ pend_tbl:
         db 0Bh, 0FFh, 00h
         db 19h, 0FFh, 00h
         db 18h, 0FFh, 00h
-; Contiguous slots 5..6 for Cirrus VGA (SR16, SR1F)
+        db 06h, 0FFh, 00h
+        db 07h, 0FFh, 00h
+        db 1Ah, 0FFh, 00h
+; Contiguous slots 8..9 for Cirrus VGA (SR16, SR1F)
 vga_tbl:
         db 16h, 0FFh, 00h
         db 1Fh, 0FFh, 00h
@@ -2101,6 +2190,8 @@ tok_len     db 0
 tok_buf     db 0, 0, 0, 0, 0, 0, 0, 0
 cur_04      db 0
 cur_05      db 0
+cur_06      db 0
+cur_07      db 0
 cur_0b      db 0
 cur_18      db 0
 cur_19      db 0
@@ -2128,7 +2219,9 @@ msg_help  db 'Flags (opt-in, combinable; omit + to enable):', 0Dh, 0Ah
           db '  /CW1 /CW0       Ext L2 Wait States: 1-WS (20ns) / 0-WS (15ns) (04h b5)', 0Dh, 0Ah
           db '  /LB4 /LB16 /CB+ L2 4B non-burst vs 16B burst line / 486 cache burst (04h)', 0Dh, 0Ah
           db '  /PC+ /PC-       DRAM Precharge +1T (0Bh=15h L2 std) / 0T (05h)', 0Dh, 0Ah
-          db '  /RA+ /RA-       DRAM Read-Ahead ON/OFF (18h b5)', 0Dh, 0Ah
+          db '  /RA+ /RA-       DRAM 0T Read Sample / Read-Ahead ON/OFF (18h b5)', 0Dh, 0Ah
+          db '  /ISA8 /ISA11    AT/ISA Bus 8.33 MHz (/4, /B33) | 11.1 MHz (/3) | /ISA6 (06h)', 0Dh, 0Ah
+          db '  /PIPE+ /FDMA+   Front-End Address Pipeline ON/OFF | Fast CPU DMA (1Ah b5,b0)', 0Dh, 0Ah
           db '  /PW+ /PW-       Posted Write ON/OFF (04h b7)', 0Dh, 0Ah
           db '  /W0+ /W0-       486 0-WS Mem Write ON/OFF (04h b6; BIOS L2 uses /W0-)', 0Dh, 0Ah
           db '  /R2..16 /R-     DRAM Refresh (/R2,/R4,/R8,/R16; /R=/R4, /R-=/R2)', 0Dh, 0Ah
@@ -2159,6 +2252,16 @@ s_cw      db ' CW=$'
 s_mode    db ' MODE=$'
 s_pc      db ' PC=$'
 s_ra      db ' RA=$'
+s_bus     db 0Dh, 0Ah, 'Bus:   06=$'
+s_b07     db ' 07=$'
+s_isa     db ' ISA=$'
+s_pipe    db ' PIPE=$'
+s_fdma    db ' FDMA=$'
+s_isa3    db '/3(11M)$'
+s_isa4    db '/4(8.3M)$'
+s_isa5    db '/5(6.7M)$'
+s_cpu     db 'CPU$'
+s_atbus   db 'AT$'
 s_sr0f    db 'VGA:   SR0F=$'
 s_sr16    db ' SR16=$'
 s_sr17    db ' SR17=$'
