@@ -1,6 +1,6 @@
 # pb430-acc2168-tuner (`ACCTUNE.COM` & `AUTOTUNE.IMG`)
 
-A pure 16-bit MS-DOS opt-in chipset, CPU L1 / External L2 cache, and Cirrus VLB VGA diagnostic & tuner (`ACCTUNE.COM`, 7,564 bytes) plus a **reset-proof, self-booting 1.44 MB FAT12 progressive auto-tuner floppy** (`AUTOTUNE.IMG` / `AUTOTUNE.COM` v1.4) for **ACC Micro 2046 / 2168 / 2168GT** 486 motherboards, developed and real-hardware tested across 6 progressive sweeps on a **Packard Bell PB430** (Legend Elite 2038).
+A 16-bit MS-DOS chipset, CPU cache, and Cirrus VLB VGA diagnostic and tuner (`ACCTUNE.COM`), plus a **self-booting 1.44 MB FAT12 auto-tuner floppy** (`AUTOTUNE.IMG` / `AUTOTUNE.COM` v2.0). The auto-tuner targets the **Packard Bell PB430** (Legend Elite 2038) with an **ACC2168GT** and no external L2 SRAM. The earlier L2 experiments are documented below.
 
 Running `ACCTUNE` with **no arguments** is completely **read-only**: it prints the live ACC2168 register values (`04h`, `05h`, `0Bh`, `18h`, `19h`, `1Ah`, `1Dh`, `1Eh`), decoded DRAM & L1/L2 cache state, and usage help without modifying hardware (and without touching VGA ports unless a Cirrus VGA flag is requested). Every tweak is strictly opt-in, combinable, and reversible.
 
@@ -80,34 +80,15 @@ Boot clean Real-Mode DOS (`F5` at `"Starting MS-DOS..."` or before `EMM386.EXE` 
 
 ---
 
-## `AUTOTUNE.IMG` & `AUTOTUNE.COM` — Reset-Proof Progressive Auto-Tuner (v1.4)
+## `AUTOTUNE.IMG` & `AUTOTUNE.COM` — L1-only Auto-Tuner (v2.0)
 
-Because aggressive DRAM or L2 cache register combinations can hard-lock the 486 local bus, `AUTOTUNE.IMG` provides a **self-booting 1.44 MB FAT12 floppy** (`PB430_TUNE`) that survives physical **RESET** button presses and automatically narrows down stable chipset/cache profiles across three progressive stress rounds.
+Remove the external L2 SRAMs, enable CPU L1 in BIOS, and start from a clean boot with no manual timing overrides. Boot `AUTOTUNE.IMG` directly, or boot clean real-mode DOS, switch to `A:`, and run `AUTOTUNE`. The sweep keeps L1 enabled, leaves BIOS shadow-cache policy alone, and never enables L2 or posted writes.
 
-### Key Architecture & Features
+The [48-entry matrix](autotune_profiles.txt) includes a boot snapshot, a clean-boot baseline, and tests for `/RA`, `/ISA8`, `/ISA11`, `/PIPE`, `/FDMA`, DRAM refresh and CAS options, and Cirrus VLB timings. Three rounds progress from a short screen to a longer stress and refresh-retention test. The tests cover timer I/O, 384 KiB of conventional RAM, code fetch, and the off-screen VGA aperture. Rank is based on normalized DRAM throughput (60%), VLB throughput (25%), and ISA I/O reads (15%). The ISA check does not exercise real DMA transfers or installed ISA peripherals.
 
-- **Zero-DOS Standalone Boot + Dual-Mode `.COM`:**
-  - `boot.asm` (512-byte custom FAT12 boot sector at `LBA 0`) loads `AUTOTUNE.COM` directly into Real Mode (`1000:0100h`) without requiring `IO.SYS`, `MSDOS.SYS`, or `COMMAND.COM`—and automatically scrubs dirty warm-reset ACC2168 registers (`0Bh != 05h` or `04h b0=1`) while preserving clean cold-POST values for diagnostic capture.
-  - `AUTOTUNE.COM` (`16,344` bytes) also runs directly from a Real-Mode MS-DOS prompt (aborting safely if `V86` mode is active).
-- **Clean 6-File Self-Healing FAT12 Disk Layout (`PB430_TUNE`):**
-  - `AUTOTUNE.COM` — 48-profile progressive auto-tuner & L2 timing sweep
-  - `AUTOTUNE.STA` — `1,024`-byte checksummed binary crash-recovery & gate readback state
-  - `RESULTS.TXT` — Plain-text ranked MB/s leaderboard + cold-POST `BootRegs` snapshot + 48-profile gate hex table (readable directly on any Windows/DOS PC)
-  - `BOOTLOG.TXT` — `16 KB` chronological play-by-play log persisted across all boots & resets
-  - `ACCTUNE.COM` — Manual CLI chipset / L1 / L2 / Cirrus VLB tuner
-  - `README.TXT` — On-disk quick-reference guide
-  - *(Deleting `RESULTS.TXT`, `BOOTLOG.TXT`, or `AUTOTUNE.STA` in Windows Explorer automatically self-heals the FAT12 directory/FAT sectors and starts a fresh sweep on next boot.)*
-- **Reset-Proof Pre-Commit State Machine:**
-  - Before writing *any* hardware register for profile `#N`, `AUTOTUNE` sets `IN_FLIGHT = 1`, flushes `AUTOTUNE.STA` + `RESULTS.TXT` + `BOOTLOG.TXT` via verified `INT 13h` sector writes, and waits `550 ms` (`10` PIT ticks) for the floppy drive head/write gate to settle.
-  - If the machine freezes, pressing physical **RESET** reboots into `AUTOTUNE`, which detects `IN_FLIGHT == 1`, marks profile `#N` as `LOCKED@Rn`, auto-skips dependent child variants, and immediately resumes at `#N+1`.
-- **3 Progressive Rounds + Soft `D000h` L2 Gate:**
-  - **L2 Soft Gate (`D000:0000` Shadow RAM):** Every L2 profile first runs an isolated 6-step tag/fill/evict check (`H0 M0 W1 M1 WR EV`) from internal ACC2168 Shadow RAM; any mismatch is softly caught (`FAIL(Gatek)` with exact `M0/W1` or `M1/EV` hex readbacks recorded) and scrubbed back to safe stock before cached DRAM code ever executes.
-  - **Round 1 (~2s/profile):** Fast screen across all 48 profiles (`384 KB` burst LFSR + opposite-polarity + byte/word RMW, prime stride, stack push/pop, Cirrus VLB VRAM aperture).
-  - **Round 2 (~5.5s/profile):** Medium soak on Round 1 survivors + `64 KB` L2-hit & `512 KB` DRAM bandwidth benchmarks.
-  - **Round 3 (~14s/profile):** Deep burn-in verification on Round 2 survivors to catch subtle thermal/refresh/RMW bit flips.
-- **Verbose Live Telemetry & Hotkeys:**
-  - Top-right `ALIVE [|] HB:xxxxxxxx` spinner/counter, Row 5 `Live HW:` register + pass/op/val bar, and 6-row live color-coded activity log.
-  - Hotkeys: `[Space]` Pause/Resume · `[S]` View `RESULTS.TXT` · `[L]` View `BOOTLOG.TXT` · `[K]` Skip · `[R]` Wipe & Retest All (including directly from the Complete Screen) · `[Q]` Exit.
+Before trying a profile, the tuner restores conservative timings, saves recovery state and waits for the floppy to settle. If the machine locks up, press **RESET**; the next boot marks that profile `LOCKED` and continues. `RESULTS.TXT` records the baseline registers, throughput and exact replay commands; `BOOTLOG.TXT` records progress. Use `[R]` then `[Y]` to retest from scratch, including from the Complete screen.
+
+Only a completed round-3 winner is exported. If booting the image, the tuner writes `A:\TUNED.BAT`; boot DOS and run `A:\INSTALL` to copy it and the matching `ACCTUNE.COM` to `C:\`. In the DOS sweep, `AUTOTUNE` writes `C:\TUNED.BAT` directly and also updates the floppy batch when run from `A:`. It reuses a matching `ACCTUNE.COM` in `C:\UTILS` or `C:\`, or copies the matching executable found beside the auto-tuner or in the current directory if `C:\ACCTUNE.COM` is absent. It does not edit `AUTOEXEC.BAT`. Try the exported batch from a clean real-mode DOS boot and verify DOS, Windows 95 and any peripherals before using it at startup; a round-3 pass does not establish Windows or peripheral stability.
 
 ### Definitive Real-Hardware PB430 L2 Cache Findings (Runs 1–6, 20ns & 15ns Tag SRAM)
 
@@ -243,8 +224,8 @@ On Windows with **zero external dependencies** (uses built-in PowerShell/C# 16/3
 
 ```powershell
 .\build.ps1           # Builds ACCTUNE.COM (7,564 B) + runs 65-case emulation test suite
-.\build_autotune.ps1  # Builds boot.asm + AUTOTUNE.COM (16,344 B) + pristine AUTOTUNE.IMG (1.44 MB)
-.\test_autotune.ps1   # Simulates all 3 rounds, lockup RESET recovery, [R]=Retest All, & FAT12 self-heal
+.\build_autotune.ps1  # Packages the matching ACCTUNE.COM and builds the 1.44 MB image
+.\test_autotune.ps1   # Simulates all 3 rounds, reset recovery, retest, and both export paths
 ```
 
 Or assemble `ACCTUNE.COM` directly with [NASM](https://www.nasm.us/):
@@ -257,8 +238,8 @@ Expected SHA-256 checksums:
 
 ```text
 722AC9382E664977F3BF396AD4EC51F590331377563F96A8E2DC99AF809004B7  ACCTUNE.COM  (7,564 bytes)
-7112CCDC4F2059E784F9A1711C683A5295E3AFE6D95D675C37643F0A446701D3  AUTOTUNE.COM (16,344 bytes)
-FFA3BFC3ED2660646CCFE85EFF54C86AE747567C6AD9A88A56C626BE1DAD6779  AUTOTUNE.IMG (1,474,560 bytes)
+DF76FFEF356383786141099DE35BEFE6B3F4C21B36E7063EFC101DFD2EA73212  AUTOTUNE.COM (15,958 bytes)
+995DEC21769D572252D8C801F7FD69D7E1D676663DF24988D5B31FBFBD7248B3  AUTOTUNE.IMG (1,474,560 bytes)
 ```
 
 ## License

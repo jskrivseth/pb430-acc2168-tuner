@@ -1,7 +1,7 @@
 ; ============================================================================
 ; boot.asm - 1.44 MB FAT12 Boot Sector for AUTOTUNE.IMG (PB430 / ACC2168GT)
 ; ============================================================================
-; Loads 32 contiguous sectors (16 KB) of AUTOTUNE.COM starting at LBA 33
+; Loads 34 contiguous sectors of AUTOTUNE.COM starting at LBA 33
 ; (Cluster 2, first data sector of standard 1.44 MB FAT12) into 1000:0100h,
 ; clears 1000:0000h (so [0000h] != 20CDh distinguishes raw boot from MS-DOS),
 ; passes DL = BIOS boot drive and AX = 0A75Eh, and jumps to 1000:0100h.
@@ -49,46 +49,38 @@ boot_main:
         mov     ss, ax
         mov     sp, 7C00h
 
-        ; Emergency hardware scrub ONLY if dirty state survived warm reset!
-        ; (Preserves authentic PB430 POST reg values on clean cold/reset boots)
-        mov     al, 04h
+        cld
+        mov     [drv_num], dl
+        mov     ax, KERNEL_SEG
+        mov     es, ax
+        mov     word [es:0000h], 0
+        mov     di, 0080h
+        mov     si, boot_regs
+        mov     cx, 16
+b_snapshot:
+        lodsb
         out     0F2h, al
+        out     0EDh, al
         in      al, 0F3h
-        cmp     al, 54h
-        jne     b_do_scrub
-        mov     al, 0Bh
-        out     0F2h, al
-        in      al, 0F3h
-        cmp     al, 05h
-        je      b_vga_chk
+        stosb
+        loop    b_snapshot
+        test    byte [es:0083h], 1
+        jnz     b_l2_err
 
-b_do_scrub:
-        mov     al, 1Ah
-        mov     ah, 24h
-        call    b_acc_wr
-        mov     al, 1Eh
-        xor     ah, ah
-        call    b_acc_wr
-        mov     al, 04h
-        mov     ah, 54h
-        call    b_acc_wr
-        mov     al, 01h
-        mov     ah, 93h
-        call    b_acc_wr
-        mov     al, 06h
-        mov     ah, 33h
-        call    b_acc_wr
-        mov     al, 0Bh
-        mov     ah, 05h
-        call    b_acc_wr
-        mov     al, 05h
+        ; A reset may retain tuned values. Restore disk-safe timings before DMA.
+        mov     si, safe_slots
+        mov     cx, 8
+b_scrub:
+        lodsb
         out     0F2h, al
+        out     0EDh, al
         in      al, 0F3h
-        and     al, 0ECh
-        or      al, 10h                 ; Page mode ON, /2 stock refresh
-        mov     ah, al
-        mov     al, 05h
-        call    b_acc_wr
+        and     al, [si]
+        or      al, [si + 1]
+        add     si, 2
+        out     0F3h, al
+        out     0EDh, al
+        loop    b_scrub
 
 b_vga_chk:
         ; Scrub Cirrus MCLK back to 1Ch (50.1 MHz) if Cirrus SR06 == 12h
@@ -101,26 +93,23 @@ b_vga_chk:
         cmp     al, 12h
         jne     b_vga_ok
         dec     dx
+        mov     al, 16h
+        out     dx, al
+        inc     dx
+        in      al, dx
+        or      al, 0C0h
+        out     dx, al
+        dec     dx
         mov     al, 1Fh
         out     dx, al
         inc     dx
-        mov     al, 1Ch
+        in      al, dx
+        and     al, 0C0h
+        or      al, 1Ch
         out     dx, al
 b_vga_ok:
         pop     dx
         sti
-        cld
-
-        mov     [drv_num], dl
-
-        ; Zero PSP marker word at 1000:0000h so AUTOTUNE knows this is raw BIOS boot
-        mov     ax, KERNEL_SEG
-        mov     es, ax
-        xor     di, di
-        xor     ax, ax
-        mov     cx, 80h
-        rep     stosw
-
         mov     si, msg_load
         call    bprint
 
@@ -201,14 +190,20 @@ bprint:
 bprint_ret:
         ret
 
-b_acc_wr:
-        out     0F2h, al
-        mov     al, ah
-        out     0F3h, al
-        ret
+b_l2_err:
+        sti
+        mov     si, msg_l2
+        call    bprint
+b_stop:
+        hlt
+        jmp     b_stop
 
+boot_regs       db 00h,01h,02h,04h,05h,06h,07h,09h,0Ah,0Bh,12h,18h,19h,1Ah,1Bh,1Ch
+safe_slots      db 04h,00h,54h, 05h,0FCh,00h, 0Bh,00h,05h, 19h,0F8h,00h
+                db 18h,0DCh,00h, 06h,00h,0B7h, 07h,0E0h,14h, 1Ah,0FEh,20h
 msg_load        db 0Dh, 0Ah, 'Loading PB430 Auto-Tuner', 0
 msg_err         db 0Dh, 0Ah, 'Disk read error - press key', 0
+msg_l2          db 'Disable external L2 first.', 0
 
 times 510 - ($ - $$) db 0
 dw 0AA55h

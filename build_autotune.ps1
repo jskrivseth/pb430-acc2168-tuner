@@ -47,7 +47,13 @@ namespace Pb430Tools
 
         public static AsmResult AssembleFile(string path)
         {
-            string[] rawLines = File.ReadAllLines(path);
+            return AssembleFile(path, new string[0]);
+        }
+
+        public static AsmResult AssembleFile(string path, string[] generated)
+        {
+            var rawLines = new List<string>(File.ReadAllLines(path));
+            rawLines.AddRange(generated);
             var syms = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             byte[] prevBytes = null;
 
@@ -59,7 +65,7 @@ namespace Pb430Tools
                 string curScope = "";
                 var buf = new List<byte>(32768);
 
-                for (int idx = 0; idx < rawLines.Length; idx++)
+                for (int idx = 0; idx < rawLines.Count; idx++)
                 {
                     int lineNo = idx + 1;
                     string line = StripComment(rawLines[idx]).Trim();
@@ -982,14 +988,66 @@ $root = $PSScriptRoot
 $bootRes = [Pb430Tools.Asm16]::AssembleFile((Join-Path $root 'boot.asm'))
 if ($bootRes.Bytes.Length -ne 512) { throw "boot.bin length $($bootRes.Bytes.Length) != 512" }
 
-$autoRes = [Pb430Tools.Asm16]::AssembleFile((Join-Path $root 'autotune.asm'))
+function Convert-AsmByte([string]$Number) {
+    if ($Number.EndsWith('h')) { return [Convert]::ToByte($Number.TrimEnd('h'), 16) }
+    return [byte]$Number
+}
+
+$flagTable = @{}
+$acctuneSource = Get-Content (Join-Path $root 'acctune.asm') -Raw
+$flagSource = [regex]::Match($acctuneSource, '(?s)flag_tbl:(.*?)pend_tbl:').Groups[1].Value
+foreach ($match in [regex]::Matches($flagSource, "db\s+\d+,\s*'([^']+)',\s*(\w+),\s*(\w+),\s*(\w+)")) {
+    $flagTable[$match.Groups[1].Value] = @(2..4 | ForEach-Object { Convert-AsmByte $match.Groups[$_].Value })
+}
+$descriptions = [System.Collections.Generic.List[string]]::new()
+$profileIndex = 0
+$generated = foreach ($row in Get-Content (Join-Path $root 'autotune_profiles.txt')) {
+    if (!$row -or $row.StartsWith('#')) { continue }
+    $name, $options = $row -split '\|', 2
+    if ($null -eq $options -or $name.Length -gt 22 -or $options.Length -gt 53 -or $name.Contains("'")) {
+        throw "Invalid profile row: $row"
+    }
+    $masks = @(255,0) * 10
+    $tokens = @('PW-') + @($options -split ' ' | Where-Object { $_ } | ForEach-Object {
+        if ($_ -notmatch '^/[A-Z0-9+-]+$') { throw "Invalid profile option: $_" }
+        $_.Substring(1)
+    })
+    foreach ($token in $tokens) {
+        if (!$flagTable.ContainsKey($token) -or $token -in @('PW','PW+')) {
+            throw "Unsupported profile flag: $token"
+        }
+        $slot, $keep, $bits = $flagTable[$token]
+        $changes = switch ($slot) {
+            0xFD { 3, 0xF8, $bits, 4, 0xFD, $keep }
+            0xF6 { 5, 0, $keep, 6, 0xE0, $bits }
+            default {
+                if ($slot -ge 10) { throw "Unsupported profile flag: $token" }
+                $slot, $keep, $bits
+            }
+        }
+        for ($i = 0; $i -lt $changes.Count; $i += 3) {
+            $offset = 2 * $changes[$i]
+            $masks[$offset] = $masks[$offset] -band $changes[$i + 1]
+            $masks[$offset + 1] = ($masks[$offset + 1] -band $changes[$i + 1]) -bor $changes[$i + 2]
+        }
+    }
+    "db $($masks -join ',')"
+    "dw prof_name_$profileIndex, prof_cmd_$profileIndex"
+    $descriptions.Add("prof_name_$profileIndex db '$($name.PadRight(22))'")
+    $descriptions.Add("prof_cmd_$profileIndex db '$options', 0")
+    $profileIndex++
+}
+$acctuneBytes = [System.IO.File]::ReadAllBytes((Join-Path $root 'ACCTUNE.COM'))
+$acctuneSum = 0L
+foreach ($b in $acctuneBytes) { $acctuneSum = ($acctuneSum * 31 + $b) -band 4294967295L }
+$generated += 'prof_table_end:', "ACCTUNE_SIZE equ $($acctuneBytes.Length)", "ACCTUNE_SUM equ $acctuneSum"
+$generated += $descriptions.ToArray()
+$autoRes = [Pb430Tools.Asm16]::AssembleFile((Join-Path $root 'autotune.asm'), [string[]]$generated)
 $autoRawLen = $autoRes.Bytes.Length
-$shLen = $autoRes.Symbols['sh_code_end'] - $autoRes.Symbols['sh_code']
 $ptLen = $autoRes.Symbols['prof_table_end'] - $autoRes.Symbols['prof_table']
 
-Write-Host "Assembled boot.bin ($($bootRes.Bytes.Length) B) and AUTOTUNE.COM ($autoRawLen B; sh_code=$shLen B, prof_table=$ptLen B)"
-if ($shLen -gt 0x300) { throw "sh_code ($shLen B) exceeds 0x300 slot!" }
-if ($ptLen -ne (48 * 64)) { throw "prof_table ($ptLen B) != 3072 (check 64-byte profile row alignment)!" }
+Write-Host "Assembled boot.bin ($($bootRes.Bytes.Length) B) and AUTOTUNE.COM ($autoRawLen B; prof_table=$ptLen B)"
+if ($ptLen -ne (48 * 24)) { throw "Invalid profile table size: $ptLen bytes (expected 48 rows of 24 bytes)" }
 if ((0x100 + $autoRawLen) -gt 0x4100) { throw "AUTOTUNE.COM ($autoRawLen B) overlaps PRISTINE_FAT0 at 0x4100!" }
 
 $autoComPath = Join-Path $root 'AUTOTUNE.COM'
@@ -1003,32 +1061,59 @@ $txtInitStr    = "PB430 / ACC2168GT Progressive Auto-Tuner - Boot disk to popula
 $txtInitBytes  = [System.Text.Encoding]::ASCII.GetBytes($txtInitStr.PadRight(12286, ' ') + "`r`n")
 $logInitStr    = "[B00 -- R0] BOOTLOG.TXT pre-allocated - Boot disk to record verbose play-by-play.`r`n"
 $logInitBytes  = [System.Text.Encoding]::ASCII.GetBytes($logInitStr.PadRight(16382, ' ') + "`r`n")
-$acctuneBytes  = [System.IO.File]::ReadAllBytes((Join-Path $root 'ACCTUNE.COM'))
+$batInit = "@ECHO OFF`r`nSET PB430WIN=`r`nECHO No completed, verified profile is available.`r`n"
+$batInitBytes = [System.Text.Encoding]::ASCII.GetBytes($batInit.PadRight(512, [char]26))
+$installer = @'
+@ECHO OFF
+SET PB430WIN=
+CALL A:\TUNED.BAT /CHECK
+IF NOT "%PB430WIN%"=="YES" GOTO NOWIN
+SET PB430WIN=
+COPY /Y A:\ACCTUNE.COM C:\ACCTUNE.COM
+IF ERRORLEVEL 1 GOTO FAIL
+COPY /Y A:\TUNED.BAT C:\TUNED.BAT
+IF ERRORLEVEL 1 GOTO FAIL
+ECHO Run C:\TUNED.BAT from clean real-mode DOS to try the winning profile.
+GOTO END
+:NOWIN
+ECHO Run AUTOTUNE to completion before installing.
+GOTO END
+:FAIL
+ECHO Install failed. Check C: and try again.
+:END
+'@ -replace "`r?`n", "`r`n"
+$installerBytes = [System.Text.Encoding]::ASCII.GetBytes($installer + "`r`n")
 
 $readmeFloppy = @"
-PB430 / ACC2168GT L2 LEAD-OFF TIMING SWEEP FLOPPY v1.2 (PB430_TUNE)
+PB430 / ACC2168GT L1-ONLY TUNING FLOPPY v2.0 (PB430_TUNE)
 ===================================================================
 NOTE ON BOOTING: This disk uses a custom standalone FAT12 boot sector (LBA 0)
 that loads AUTOTUNE.COM directly into Real Mode without needing MS-DOS system
-files (IO.SYS / MSDOS.SYS / COMMAND.COM). All 6 files on disk are visible here:
-  - AUTOTUNE.COM : Self-booting / DOS 48-profile L2 lead-off timing sweep v1.2
-  - AUTOTUNE.STA : 1,024-byte crash-recovery & M0/W1 hex state file
-  - RESULTS.TXT  : Ranked MB/s leaderboard + 48-profile M0/W1 readback table
+files (IO.SYS / MSDOS.SYS / COMMAND.COM). Files on disk:
+  - AUTOTUNE.COM : Standalone / real-mode DOS 48-profile L1-only sweep
+  - AUTOTUNE.STA : 1,024-byte crash-recovery state file
+  - RESULTS.TXT  : Ranked DRAM, VLB and ISA throughput and exact flags
   - BOOTLOG.TXT  : Chronological verbose event log across all boots & resets
+  - TUNED.BAT    : Winning profile after all three rounds; initially inactive
+  - INSTALL.BAT  : Copies the completed batch and ACCTUNE to C: from DOS
   - ACCTUNE.COM  : Manual CLI chipset / L1 / L2 / Cirrus VLB tuner
   - README.TXT   : This reference file
 
 HOW TO USE ON THE PACKARD BELL PB430:
-1. Set Cache: [ Disabled ] in PB430 F2 BIOS Setup so POST always reaches boot.
+1. Remove external L2 SRAMs and enable CPU L1 in BIOS Setup.
 2. Insert this floppy and power on. Watch the top-right ALIVE [|] HB:xxxxxxxx
    spinner + Row 5 Live HW register/pass/op bar + scrolling Verbose Activity Log:
    as long as the spinner & hex HB counter are moving, the machine is alive!
 3. IF THE SYSTEM FREEZES: wait ~2s to confirm HB stopped, then press RESET!
    Before touching any register, AUTOTUNE already flushed the pending profile
    to AUTOTUNE.STA + RESULTS.TXT + BOOTLOG.TXT and waited 550 ms. On reboot it
-   marks that profile LOCKED, auto-skips child variants, and continues!
+   marks that profile LOCKED and continues.
 4. Keys: [Space]=Pause  [S]=RESULTS.TXT  [L]=BOOTLOG.TXT  [K]=Skip  [R]=Retest All
    (From the Complete Screen, press [R] then [Y] anytime to wipe & retest all!)
+5. After completion, boot clean DOS and run A:\INSTALL. Or run AUTOTUNE.COM
+   from clean DOS with A: as the current drive to export directly to C:.
+   The batch leaves posted writes off and never modifies AUTOEXEC.BAT.
+   Test DOS and Windows 95 manually before using the profile at startup.
 "@ -replace "`r?`n", "`r`n"
 $readmeBytes = [System.Text.Encoding]::ASCII.GetBytes($readmeFloppy)
 
@@ -1037,14 +1122,16 @@ $entries.Add((New-Object Pb430Tools.Fat12Builder+FileEntry -Property @{ Name8='A
 $entries.Add((New-Object Pb430Tools.Fat12Builder+FileEntry -Property @{ Name8='AUTOTUNE'; Ext3='STA'; Data=$staInitBytes;  FixedSecs=2 }))
 $entries.Add((New-Object Pb430Tools.Fat12Builder+FileEntry -Property @{ Name8='RESULTS';  Ext3='TXT'; Data=$txtInitBytes;  FixedSecs=24 }))
 $entries.Add((New-Object Pb430Tools.Fat12Builder+FileEntry -Property @{ Name8='BOOTLOG';  Ext3='TXT'; Data=$logInitBytes;  FixedSecs=32 }))
+$entries.Add((New-Object Pb430Tools.Fat12Builder+FileEntry -Property @{ Name8='TUNED';    Ext3='BAT'; Data=$batInitBytes;  FixedSecs=1 }))
+$entries.Add((New-Object Pb430Tools.Fat12Builder+FileEntry -Property @{ Name8='INSTALL';  Ext3='BAT'; Data=$installerBytes; FixedSecs=1 }))
 $entries.Add((New-Object Pb430Tools.Fat12Builder+FileEntry -Property @{ Name8='ACCTUNE';  Ext3='COM'; Data=$acctuneBytes;  FixedSecs=0 }))
 $entries.Add((New-Object Pb430Tools.Fat12Builder+FileEntry -Property @{ Name8='README';   Ext3='TXT'; Data=$readmeBytes;   FixedSecs=0 }))
 
 $lbaMap = $null
 $pristineImg = [Pb430Tools.Fat12Builder]::BuildFloppy144($bootRes.Bytes, $entries, [ref]$lbaMap)
 Write-Host ("FAT12 LBA Map: " + (($lbaMap.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '))
-if ($lbaMap['AUTOTUNE.COM'] -ne 33 -or $lbaMap['AUTOTUNE.STA'] -ne 67 -or $lbaMap['RESULTS.TXT'] -ne 69 -or $lbaMap['BOOTLOG.TXT'] -ne 93) {
-    throw "FAT12 LBA mismatch! Expected AUTOTUNE.COM=33, AUTOTUNE.STA=67, RESULTS.TXT=69, BOOTLOG.TXT=93"
+if ($lbaMap['AUTOTUNE.COM'] -ne 33 -or $lbaMap['AUTOTUNE.STA'] -ne 67 -or $lbaMap['RESULTS.TXT'] -ne 69 -or $lbaMap['BOOTLOG.TXT'] -ne 93 -or $lbaMap['TUNED.BAT'] -ne 125 -or $lbaMap['INSTALL.BAT'] -ne 126) {
+    throw "FAT12 LBA mismatch for fixed-layout files"
 }
 
 # Stamp pristine FAT1 sector 0 (LBA 1) and Root Dir sector 0 (LBA 19) into LBA 65 & 66

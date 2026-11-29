@@ -1,10 +1,11 @@
 # ============================================================================
 # test_autotune.ps1 - Full Boot + Hardware Lockup + Reset-Loop Verifier
 # ============================================================================
+param([switch]$FullStress)
 $ErrorActionPreference = 'Stop'
 
 # First build fresh AUTOTUNE.COM + AUTOTUNE.IMG
-& (Join-Path $PSScriptRoot 'build_autotune.ps1')
+. (Join-Path $PSScriptRoot 'build_autotune.ps1')
 
 $simCs = @'
 using System;
@@ -28,7 +29,7 @@ namespace Pb430Sim
         public byte[] VgaSr = new byte[256];
         public byte AccIdx = 0, VgaIdx = 0, CmosIdx = 0;
         public bool NmiMasked = false;
-        public uint Cr0 = 0x60000010; // Boot with Cache Disabled in BIOS Setup!
+        public uint Cr0 = 0x10;
 
         // Simulated 128 KB L2 SRAM (32,768 dwords) + Tag
         public uint[] SramData = new uint[32768];
@@ -51,8 +52,15 @@ namespace Pb430Sim
         public uint LastDiskWriteTick = 0;
         public bool ArmedForTuning = false;
         public int ResetsTriggered = 0;
+        public bool SawLockLog;
         public HashSet<string> InjectedLocksDone = new HashSet<string>();
-        public bool RetainCorruptArmed = false;
+        public int RetentionVerifyIp, BurstVerifyIp, StressEnterIp, StressPassCountOffset;
+        public Dictionary<string, byte[]> DosFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<int, Tuple<string, int>> handles = new Dictionary<int, Tuple<string, int>>();
+        int nextHandle = 5, pitCount;
+        bool pitHigh, dos, dosReportComplete, rawBatchWritten;
+        public byte DosDrive;
+        public int DosExitCode = -1;
 
         public PcMachine(byte[] diskImg)
         {
@@ -64,23 +72,23 @@ namespace Pb430Sim
         {
             if (powerOn)
             {
-                // Power-on PB430 BIOS state with Cache: [ Disabled ] in F2 Setup
-                AccRegs[0x00] = 0x20;
-                AccRegs[0x01] = 0x93;
-                AccRegs[0x02] = 0x39;
+                // PB430 QuickChip POST with L1 enabled and no external SRAM.
+                AccRegs[0x00] = 0xA9;
+                AccRegs[0x01] = 0xBF;
+                AccRegs[0x02] = 0xF9;
                 AccRegs[0x04] = 0x54;
-                AccRegs[0x05] = 0x18;
-                AccRegs[0x06] = 0x33;
-                AccRegs[0x07] = 0x18;
-                AccRegs[0x09] = 0x03;
+                AccRegs[0x05] = 0x9C;
+                AccRegs[0x06] = 0xB7;
+                AccRegs[0x07] = 0xF4;
+                AccRegs[0x09] = 0x0F;
                 AccRegs[0x0A] = 0x04;
                 AccRegs[0x0B] = 0x05;
-                AccRegs[0x12] = 0x00;
-                AccRegs[0x18] = 0x20;
-                AccRegs[0x19] = 0x00;
-                AccRegs[0x1A] = 0x24;
+                AccRegs[0x12] = 0x09;
+                AccRegs[0x18] = 0x00;
+                AccRegs[0x19] = 0x08;
+                AccRegs[0x1A] = 0x2C;
                 AccRegs[0x1B] = 0x10;
-                AccRegs[0x1C] = 0x82;
+                AccRegs[0x1C] = 0xFE;
                 AccRegs[0x1D] = 0x00;
                 AccRegs[0x1E] = 0x00;
                 VgaSr[0x06] = 0x12;
@@ -91,8 +99,7 @@ namespace Pb430Sim
             }
             // Note: On physical RESET button, we intentionally DO NOT clear AccRegs[]
             // so we prove AUTOTUNE scrubs dirty L2/chipset regs BEFORE floppy I/O!
-            AccRegs[0x04] = 0x54; // BIOS Setup Cache: [ Disabled ] always boots L2 OFF
-            Cr0 = 0x60000010;
+            Cr0 = 0x10;
             Array.Clear(R, 0, 8);
             CS = 0x0000; DS = 0x0000; ES = 0x0000; SS = 0x0000;
             IP = 0x7C00; R[4] = 0x7C00;
@@ -100,11 +107,28 @@ namespace Pb430Sim
             IF = true; DF = false; CF = false; ZF = false; SF = false; OF = false;
             Halted = false;
             ArmedForTuning = false;
+            rawBatchWritten = false;
 
             // Load boot sector LBA 0 -> 0000:7C00
             Array.Copy(Disk, 0, Ram, 0x7C00, 512);
             // BDA conventional memory = 640 KB (0280h) at 0040:0013
             Ram[0x413] = 0x80; Ram[0x414] = 0x02;
+        }
+
+        public void StartDos(byte[] program, byte drive, string launchPath)
+        {
+            dos = true;
+            DosDrive = drive;
+            CS = DS = ES = SS = 0x1000;
+            IP = 0x0100;
+            R[4] = 0xFFFE;
+            Ram[0x10000] = 0xCD;
+            Ram[0x10001] = 0x20;
+            Ram[0x10003] = 0xA0;
+            Ram[0x1002D] = 0x0F;
+            byte[] environment = Encoding.ASCII.GetBytes("PATH=C:\\DOS\0\0\u0001\0" + launchPath + "\0");
+            Array.Copy(environment, 0, Ram, 0xF000, environment.Length);
+            Array.Copy(program, 0, Ram, 0x10100, program.Length);
         }
 
         uint GetBdaTicks()
@@ -120,20 +144,11 @@ namespace Pb430Sim
         double SpeedFactor()
         {
             double f = 1.0;
-            bool l2 = (AccRegs[0x04] & 0x01) != 0;
-            if (l2)
-            {
-                bool cw1 = (AccRegs[0x04] & 0x20) != 0;
-                bool b16 = (AccRegs[0x04] & 0x10) != 0;
-                bool cb  = (AccRegs[0x04] & 0x08) != 0;
-                bool wb  = (AccRegs[0x1E] & 0x20) != 0;
-                f *= cw1 ? 1.26 : 1.38;
-                if (b16) f *= 1.08;
-                if (cb)  f *= 1.04;
-                if (wb)  f *= 1.07;
-            }
-            if ((AccRegs[0x04] & 0x80) != 0) f *= 1.06; // /PW
-            if ((AccRegs[0x04] & 0x40) != 0) f *= 1.015; // /W0+
+            if (AccRegs[0x06] == 0x33) f *= 1.10;
+            if (AccRegs[0x06] == 0x13) f *= 1.20;
+            if ((AccRegs[0x18] & 0x20) != 0) f *= 1.08;
+            if ((AccRegs[0x1A] & 0x20) == 0) f *= 1.05;
+            if ((AccRegs[0x1A] & 1) != 0) f *= 1.02;
             int rf = AccRegs[0x05] & 0x03;
             if (rf == 1) f *= 1.015; else if (rf == 2) f *= 1.025; else if (rf == 3) f *= 1.03;
             if ((AccRegs[0x18] & 0x02) != 0) f *= 1.01; // /BR
@@ -147,12 +162,16 @@ namespace Pb430Sim
 
         bool IsStockSafe()
         {
-            return (AccRegs[0x01] == 0x93) &&
+            return (AccRegs[0x02] == 0xF9) &&
                    (AccRegs[0x04] == 0x54) &&
-                   ((AccRegs[0x05] & 0x13) == 0x10) &&
-                   (AccRegs[0x06] == 0x33) &&
+                   (AccRegs[0x05] == 0x9C) &&
+                   (AccRegs[0x06] == 0xB7) &&
+                   (AccRegs[0x07] == 0xF4) &&
                    (AccRegs[0x0B] == 0x05) &&
-                   ((AccRegs[0x1A] & 0x18) == 0x00) &&
+                   (AccRegs[0x18] == 0x00) &&
+                   (AccRegs[0x19] == 0x08) &&
+                   ((AccRegs[0x1A] & 0x21) == 0x20) &&
+                   ((VgaSr[0x16] & 0xC0) == 0xC0) &&
                    ((VgaSr[0x1F] & 0x3F) == 0x1C);
         }
 
@@ -165,7 +184,7 @@ namespace Pb430Sim
                 uint elapsed = GetBdaTicks() - LastDiskWriteTick;
                 if (elapsed < 10)
                     throw new Exception("SAFETY VIOLATION: Modified " + desc + " after only " + elapsed + " ticks (<10 settle ticks)!");
-                if (Disk[67 * 512 + 0x0A] != 1)
+                if ((dos ? DosFiles["AUTOTUNE.STA"][0x0A] : Disk[67 * 512 + 0x0A]) != 1)
                     throw new Exception("SAFETY VIOLATION: Modified " + desc + " with Disk STA IN_FLIGHT != 1!");
                 ArmedForTuning = true;
             }
@@ -454,7 +473,7 @@ namespace Pb430Sim
                 {
                     // Use fast ticks during idle wait loops, realistic 486/5x86 CPI during memory benchmarks
                     bool inBenchLoop = (CS == 0x1000 && DS >= 0x2000);
-                    double baseCpt = inBenchLoop ? 120000.0 : 2200.0;
+                    double baseCpt = inBenchLoop ? 24000.0 : 2200.0;
                     tickAccum += 1.0 / (baseCpt * SpeedFactor());
                     if (tickAccum >= 1.0)
                     {
@@ -462,31 +481,22 @@ namespace Pb430Sim
                         tickAccum -= addT;
                         SetBdaTicks(GetBdaTicks() + addT);
 
-                        // Fault injection: if /R16 slow refresh (05h b1:0 == 3) is held >= 8 ticks (Round 2!),
-                        // flip 1 bit in DRAM 0x30100 to simulate capacitor charge-leak drop!
-                        if ((AccRegs[0x05] & 0x03) == 3 && !RetainCorruptArmed && Disk[64 * 512 + 0x08] >= 2)
-                        {
-                            RetainCorruptArmed = true;
-                        }
-                        if (RetainCorruptArmed && (AccRegs[0x05] & 0x03) == 3 && Disk[64 * 512 + 0x08] >= 2)
-                        {
-                            Ram[0x38000] ^= 0x01;
-                            RetainCorruptArmed = false;
-                        }
                     }
                 }
 
-                if (CS == 0x1000 && ArmedForTuning && (AccRegs[0x04] & 0x09) == 0x09)
+                if (!dos && CS == 0x1000 && ArmedForTuning)
                 {
-                    // Simulate hard lockup when 486 Cache Burst (04h b3=1, e.g. #45 04=3Bh) is enabled, matching real PB430!
-                    throw new LockupException("Simulated 04h b3=1 (486 CB+) bus lockup");
+                    int round = Disk[67 * 512 + 0x08];
+                    if (AccRegs[0x06] == 0x13 && (AccRegs[0x1A] & 1) != 0 && InjectedLocksDone.Add("turbo-dma"))
+                        throw new LockupException("Simulated turbo ISA + fast DMA bus lockup");
+                    if (IP == RetentionVerifyIp && round == 2 && (AccRegs[0x05] & 3) == 3)
+                        Ram[0x38000] ^= 1;
+                    if (IP == BurstVerifyIp && GetR16(3) == 0x2000 && (AccRegs[0x0B] & 3) == 0)
+                        Ram[0x38000] ^= 1;
                 }
-
-                if (Disk[67 * 512 + 0x08] == 4 && Disk[67 * 512 + 0x0A] == 0 && IsStockSafe())
-                {
-                    // Queue 'Q' so summary_viewer exits cleanly to halt_spin!
-                    if (keyQueue.Count == 0) keyQueue.Enqueue(0x1051); // 'Q'
-                }
+                // Keep one full stress pass per round unless testing the full hardware iteration budget.
+                if (CS == 0x1000 && StressEnterIp != 0 && IP == StressEnterIp)
+                    WriteM16(CS, (ushort)StressPassCountOffset, 1);
 
                 int segOvr = -1;
                 bool op32 = false, rep = false;
@@ -939,6 +949,11 @@ namespace Pb430Sim
                     {
                         byte port = Fetch8();
                         if (port == 0xF3) SetR8(0, AccRegs[AccIdx]);
+                        else if (port == 0x40)
+                        {
+                            SetR8(0, (byte)(pitHigh ? pitCount >> 8 : pitCount));
+                            pitHigh = !pitHigh;
+                        }
                         else SetR8(0, 0);
                         break;
                     }
@@ -946,18 +961,18 @@ namespace Pb430Sim
                     {
                         byte port = Fetch8(); byte al = GetR8(0);
                         if (port == 0xF2) AccIdx = al;
+                        else if (port == 0x43 && al == 0) { pitCount -= 37; pitHigh = false; }
                         else if (port == 0xF3)
                         {
-                            // Enforce D000h Shadow RAM isolation on L2 transitions
-                            if (AccIdx == 0x04 && ((AccRegs[0x04] & 1) == 0) && ((al & 1) != 0))
-                            {
-                                if (CS != 0xD000 || SS != 0xD000 || IF || !NmiMasked)
-                                    throw new Exception("HAZARD: Enabled L2 outside D000h Shadow RAM / CLI / NMI-mask!");
-                                CheckTuningArmInvariant("ACC 04h L2 ON");
-                            }
+                            if (AccIdx == 0x02 || (AccIdx == 0x04 && (al & 0x81) != 0))
+                                throw new Exception("HAZARD: Modified shadow policy or enabled L2/posted writes!");
                             else if (AccIdx == 0x04 && al != 0x54) CheckTuningArmInvariant(string.Format("ACC 04h=0x{0:X2}", al));
                             else if (AccIdx == 0x0B && al != 0x05) CheckTuningArmInvariant(string.Format("ACC 0Bh=0x{0:X2}", al));
                             else if (AccIdx == 0x05 && (al & 3) != 0) CheckTuningArmInvariant(string.Format("ACC 05h=0x{0:X2}", al));
+                            else if ((AccIdx == 6 && al != 0xB7) || (AccIdx == 7 && al != 0xF4) ||
+                                (AccIdx == 0x18 && al != 0) || (AccIdx == 0x19 && al != 8) ||
+                                (AccIdx == 0x1A && (al & 0x21) != 0x20))
+                                CheckTuningArmInvariant(string.Format("ACC {0:X2}h=0x{1:X2}", AccIdx, al));
                             AccRegs[AccIdx] = al;
                         }
                         else if (port == 0x70) { CmosIdx = (byte)(al & 0x7F); NmiMasked = (al & 0x80) != 0; }
@@ -979,7 +994,8 @@ namespace Pb430Sim
                             if (VgaIdx == 0x06) VgaSr[0x06] = (byte)(((al & 0x17) == 0x12) ? 0x12 : 0x0F);
                             else
                             {
-                                if (VgaIdx == 0x1F && (al & 0x3F) != 0x1C) CheckTuningArmInvariant(string.Format("VGA SR1F=0x{0:X2}", al));
+                                if ((VgaIdx == 0x1F && (al & 0x3F) != 0x1C) || (VgaIdx == 0x16 && (al & 0xC0) != 0xC0))
+                                    CheckTuningArmInvariant(string.Format("VGA SR{0:X2}=0x{1:X2}", VgaIdx, al));
                                 VgaSr[VgaIdx] = al;
                             }
                         }
@@ -1002,14 +1018,90 @@ namespace Pb430Sim
         ushort ReadFileMem16(byte m, int segOvr) { ushort s, o; DecodeEA(m, segOvr, out s, out o); return ReadM16(s, o); }
         uint ReadFileMem32(byte m, int segOvr) { ushort s, o; DecodeEA(m, segOvr, out s, out o); return ReadM32(s, o); }
 
+        string DosName()
+        {
+            int start = (DS << 4) + GetR16(2);
+            int end = start;
+            while (Ram[end] != 0) end++;
+            return Encoding.ASCII.GetString(Ram, start, end - start);
+        }
+
+        void SetDosResult(int ax, bool error = false) { SetR16(0, (ushort)ax); CF = error; }
+
+        void HandleDosInt(byte ah, int step)
+        {
+            if (!IsStockSafe())
+                throw new Exception("HAZARD: DOS I/O with non-stock timings!");
+            int bx = GetR16(3), cx = GetR16(1), dx = GetR16(2);
+            int address = (DS << 4) + dx;
+            if (ah == 0x4C) { DosExitCode = GetR8(0); Halted = true; return; }
+            if (ah == 0x09) return;
+            if (ah == 0x19) { SetR8(0, DosDrive); return; }
+            if (ah == 0x3D || ah == 0x3C || ah == 0x5B)
+            {
+                string path = DosName();
+                if (!DosFiles.ContainsKey(path) && ah == 0x3D) { SetDosResult(2, true); return; }
+                if (DosFiles.ContainsKey(path) && ah == 0x5B) { SetDosResult(80, true); return; }
+                if (ah != 0x3D) DosFiles[path] = new byte[0];
+                int handle = nextHandle++;
+                handles.Add(handle, Tuple.Create(path, 0));
+                SetDosResult(handle);
+                return;
+            }
+            if (ah == 0x41) { CF = !DosFiles.Remove(DosName()); return; }
+            var file = handles[bx];
+            byte[] data = DosFiles[file.Item1];
+            if (ah == 0x3E) { handles.Remove(bx); CF = false; return; }
+            if (ah == 0x68)
+            {
+                if (file.Item1 == "AUTOTUNE.STA") StaVerifiedSinceWrite = true;
+                if (file.Item1 == "RESULTS.TXT") TxtVerifiedSinceWrite = true;
+                CF = false;
+                return;
+            }
+            if (ah == 0x42 && GetR8(0) == 0 && cx == 0 && dx == 0)
+            {
+                handles[bx] = Tuple.Create(file.Item1, 0);
+                SetDosResult(0);
+                return;
+            }
+            if (ah == 0x3F)
+            {
+                int size = Math.Min(cx, data.Length - file.Item2);
+                Array.Copy(data, file.Item2, Ram, address, size);
+                handles[bx] = Tuple.Create(file.Item1, file.Item2 + size);
+                SetDosResult(size);
+                return;
+            }
+            if (ah == 0x40)
+            {
+                int end = file.Item2 + cx;
+                if (data.Length < end) { Array.Resize(ref data, end); DosFiles[file.Item1] = data; }
+                Array.Copy(Ram, address, data, file.Item2, cx);
+                handles[bx] = Tuple.Create(file.Item1, end);
+                if (file.Item1 == "RESULTS.TXT") dosReportComplete = DosFiles["AUTOTUNE.STA"][8] == 4;
+                LastDiskWriteTick = GetBdaTicks();
+                ArmedForTuning = false;
+                SetDosResult(cx);
+                return;
+            }
+            throw new Exception("Unsupported INT 21h AH=" + ah);
+        }
+
         void HandleBiosInt(byte iv, Queue<ushort> keyQueue, int step)
         {
             byte ah = GetR8(4);
             if (iv == 0x10) return;
+            if (iv == 0x21 && dos) { HandleDosInt(ah, step); return; }
             if (iv == 0x16)
             {
                 if (ah == 0x01) { ZF = (keyQueue.Count == 0); if (!ZF) SetR16(0, keyQueue.Peek()); return; }
-                if (ah == 0x00) { SetR16(0, keyQueue.Count > 0 ? keyQueue.Dequeue() : (ushort)0x1C0D); return; }
+                if (ah == 0x00)
+                {
+                    bool done = dos ? dosReportComplete : rawBatchWritten && Disk[67 * 512 + 8] == 4 && TxtVerifiedSinceWrite;
+                    SetR16(0, keyQueue.Count > 0 ? keyQueue.Dequeue() : (ushort)(done ? 0x1051 : 0x1C0D));
+                    return;
+                }
                 return;
             }
             if (iv == 0x13)
@@ -1041,6 +1133,9 @@ namespace Pb430Sim
                     ArmedForTuning = false;
                     if (lba == 67) { LastStaWriteStep = step; StaVerifiedSinceWrite = false; }
                     if (lba == 69) TxtVerifiedSinceWrite = false;
+                    if (lba == 125) rawBatchWritten = true;
+                    if (ResetsTriggered > 0 && !SawLockLog && lba >= 93 && lba < 125)
+                        SawLockLog = Encoding.ASCII.GetString(Disk, 93 * 512, 32 * 512).Contains("LOCKUP RECOVERED");
                     CF = false; SetR8(4, 0); return;
                 }
                 throw new Exception("Unsupported INT 13h AH=" + ah);
@@ -1055,6 +1150,12 @@ Add-Type -TypeDefinition $simCs -Language CSharp
 
 $imgBytes = [System.IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'AUTOTUNE.IMG'))
 $vm = New-Object Pb430Sim.PcMachine(,$imgBytes)
+$vm.RetentionVerifyIp = $autoRes.Symbols['verify_lfsr_384k']
+$vm.BurstVerifyIp = $autoRes.Symbols['stress_burst_384k.ver_seg']
+if (!$FullStress) {
+    $vm.StressEnterIp = $autoRes.Symbols['exec_profile_test.iters_set']
+    $vm.StressPassCountOffset = $autoRes.Symbols['stress_passes']
+}
 $keys = New-Object 'System.Collections.Generic.Queue[uint16]'
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1089,17 +1190,50 @@ $lines | Select-Object -First 75 | ForEach-Object { Write-Host $_ }
 
 # Assertions on final simulated RESULTS.TXT
 if (-not $rptText.Contains("ALL 3 ROUNDS COMPLETE")) { throw "Report missing ALL 3 ROUNDS COMPLETE!" }
-if (-not $rptText.Contains("BootRegs(00..1Ch): 20 93 39 54 18 33 18 03 04 05 00 20 00 24 10 82")) { throw "BootRegs snapshot mismatch!" }
-if (-not $rptText.Contains("03 A1: 04=37h 128b Bst WT PASS R3 (OK)")) { throw "#03 (04=37h WT) should PASS R3!" }
-if (-not $rptText.Contains("15 B1: 04=37h 128b Bst WB PASS R3 (OK)")) { throw "#15 (04=37h WB) should PASS R3!" }
-if (-not $rptText.Contains("32 C4: 04=17h 0WS 128b WT FAIL(Gate1)")) { throw "#32 (04=17h 0WS on 20ns Data SRAM) should FAIL(Gate1)!" }
-if (-not $rptText.Contains("38 C10:04=3Fh 128b+CB+ WT LOCKED@R1")) { throw "#38 (04=3Fh CB+) should test lockup reset!" }
+if (-not $rptText.Contains("BootRegs(00..1Ch): A9 BF F9 54 9C B7 F4 0F 04 05 09 00 08 2C 10 FE")) { throw "Cold POST snapshot lost during warm-reset recovery!" }
+if ($rptText -notmatch '01 Clean boot baseline\s+PASS R3 \(OK\)\s+100\.0%') { throw "#01 should set the round baseline!" }
+if ($rptText -notmatch '06 Address pipeline\s+PASS R3 \(OK\)') { throw "#06 should test and pass pipelining!" }
+if ($rptText -notmatch '16 Refresh /16 \+ BR8\s+FAIL@R2\(S6\)') { throw "#16 should fail the retention test in round 2!" }
+if ($rptText -notmatch '24 Turbo \+ pipe \+ DMA\s+LOCKED@R1') { throw "#24 should exercise recovery from a lockup!" }
+if ($rptText -notmatch '47 Tight CAS \+ pipeline\s+FAIL@R1\(S2\)') { throw "#47 should fail the RMW test!" }
+
+$winningCommand = [regex]::Match($rptText, '(?m)^        (ACCTUNE /L1 /PW-[^\r\n]*)')
+if (!$winningCommand.Success) { throw 'Report does not print the exact winning options!' }
+$expectedCommand = 'C:\' + $winningCommand.Groups[1].Value.TrimEnd().Replace('ACCTUNE ', 'ACCTUNE.COM ')
+$batch = [Text.Encoding]::ASCII.GetString([Pb430Tools.Fat12Builder]::ReadFileFromFat12($vm.Disk, 'TUNED.BAT'))
+if (($batch -split "`r`n") -notcontains $expectedCommand -or $batch -notmatch 'SET PB430WIN=YES') {
+    throw 'Standalone export did not write the winning command and installer marker to A:\TUNED.BAT!'
+}
+$installerText = [Text.Encoding]::ASCII.GetString([Pb430Tools.Fat12Builder]::ReadFileFromFat12($vm.Disk, 'INSTALL.BAT'))
+if ($installerText -notmatch 'CALL A:\\TUNED\.BAT /CHECK' -or
+    !$installerText.Contains('COPY /Y A:\TUNED.BAT C:\TUNED.BAT') -or $installerText -match 'AUTOEXEC') {
+    throw 'Floppy installer did not guard the batch copy or tried to change AUTOEXEC!'
+}
+
+$vmDos = New-Object Pb430Sim.PcMachine(,$imgBytes)
+$vmDos.DosFiles['AUTOTUNE.STA'] = [Pb430Tools.Fat12Builder]::ReadFileFromFat12($vm.Disk, 'AUTOTUNE.STA')
+$vmDos.DosFiles['A:\ACCTUNE.COM'] = $acctuneBytes
+$vmDos.DosFiles['A:\TUNED.BAT'] = New-Object byte[] 512
+$vmDos.DosFiles['C:\AUTOEXEC.BAT'] = [Text.Encoding]::ASCII.GetBytes('@ECHO OFF')
+$vmDos.StartDos($autoRes.Bytes, 2, 'A:\AUTOTUNE.COM')
+$vmDos.RunUntilDoneOrLock(25000000L, $keys)
+if ($vmDos.DosExitCode -ne 0) { throw "AUTOTUNE in DOS exited with code $($vmDos.DosExitCode)!" }
+foreach ($path in @('C:\TUNED.BAT', 'A:\TUNED.BAT')) {
+    if (!$vmDos.DosFiles.ContainsKey($path) -or ([Text.Encoding]::ASCII.GetString($vmDos.DosFiles[$path]) -split "`r`n") -notcontains $expectedCommand) {
+        throw "DOS export did not write the winning command to $path!"
+    }
+}
+if ([Convert]::ToBase64String($vmDos.DosFiles['C:\ACCTUNE.COM']) -ne [Convert]::ToBase64String($acctuneBytes) -or
+    [Text.Encoding]::ASCII.GetString($vmDos.DosFiles['C:\AUTOEXEC.BAT']) -ne '@ECHO OFF') {
+    throw 'DOS did not install the matching ACCTUNE.COM or changed AUTOEXEC.BAT!'
+}
+Write-Host '[SIM] Verified both batch export paths and untouched AUTOEXEC.BAT.'
 
 $logBytes = [Pb430Tools.Fat12Builder]::ReadFileFromFat12($vm.Disk, 'BOOTLOG.TXT')
 $logText  = [System.Text.Encoding]::ASCII.GetString($logBytes)
 Write-Host "--- Sample tail of A:\BOOTLOG.TXT from simulated AUTOTUNE.IMG ---"
 (($logText -split "`r`n") | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -Last 14) | ForEach-Object { Write-Host $_ }
-if (-not $logText.Contains("LOCKUP RECOVERED") -or -not $logText.Contains("ALL 3 ROUNDS COMPLETE")) {
+if (!$vm.SawLockLog -or -not $logText.Contains("ALL 3 ROUNDS COMPLETE")) {
     throw "BOOTLOG.TXT missing expected verbose recovery/completion entries!"
 }
 
@@ -1113,6 +1247,9 @@ $kRetest.Enqueue(0x1559) # 'Y' to confirm wipe & retest all
 $kRetest.Enqueue(0x1051) # 'Q' during/after profile #00 or next poll
 $vmRetest.RunUntilDoneOrLock(25000000L, $kRetest)
 if ($vmRetest.Disk[67 * 512 + 0x08] -ne 1) { throw "Complete Screen [R]->[Y] failed to reset ST_PHASE to Round 1!" }
+if ([Text.Encoding]::ASCII.GetString([Pb430Tools.Fat12Builder]::ReadFileFromFat12($vmRetest.Disk, 'TUNED.BAT')) -match 'SET PB430WIN=YES') {
+    throw 'Retest left a stale winning batch on the floppy!'
+}
 Write-Host "[SIM] Verified [R]->[Y] Retest All from Complete Screen resets cleanly to Round 1!"
 
 $doneCopy2 = [byte[]]$vm.Disk.Clone()

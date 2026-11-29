@@ -1,5 +1,5 @@
 ; ============================================================================
-; autotune.asm - PB430 / ACC2168GT Progressive Hardware Auto-Tuner v1.0
+; autotune.asm - PB430 / ACC2168GT L1-only Auto-Tuner v2.0
 ; ============================================================================
 ; Runs either:
 ;   1) Directly from AUTOTUNE.IMG FAT12 boot sector (no MS-DOS needed; uses
@@ -8,14 +8,12 @@
 ;      AUTOTUNE.STA & RESULTS.TXT with INT 21h AH=68h commit/flush).
 ;
 ; Crash/Lockup-Proof Loop Protocol:
-;   1. Scrubs ACC2168, External L2 (via D000h Shadow RAM clean-out), CPU L1,
-;      and Cirrus VLB VGA to safe PB430 stock state BEFORE any disk I/O.
+;   1. Scrubs ACC2168 and Cirrus VLB VGA to conservative settings before disk I/O.
 ;   2. Writes pending (Round, Profile, IN_FLIGHT=1) to AUTOTUNE.STA + updates
 ;      RESULTS.TXT, reads back sectors to force physical write flush, and
 ;      waits 10 BIOS ticks (~550 ms) for floppy/Gotek settle BEFORE touching
 ;      any hardware tuning register.
-;   3. Executes L2 hardware diag & L2 tag-init/soft-gate from ACC2168 internal
-;      D000:0000 Shadow RAM (avoiding both conventional DRAM and VLB bus).
+;   3. Applies L1-only settings; never enables external L2 or posted writes.
 ;   4. Runs progressive 3-round stress + MB/s benchmark (R1 ~2s, R2 ~5.5s,
 ;      R3 ~14s), scrubs back to stock, records PASS/FAIL + speeds, and loops.
 ; ============================================================================
@@ -23,14 +21,14 @@
 bits 16
 org 100h
 
-; Disk layout constants on AUTOTUNE.IMG v1.2 (1.44 MB FAT12)
+; Disk layout constants on AUTOTUNE.IMG (1.44 MB FAT12)
 ; Root Dir Entry 0 = Volume Label 'PB430_TUNE' (0 data clusters)
 ; File 1: AUTOTUNE.COM = LBA 33..66  (34 sectors = 17,408 bytes)
 ; File 2: AUTOTUNE.STA = LBA 67..68  ( 2 sectors =  1,024 bytes)
 ; File 3: RESULTS.TXT  = LBA 69..92  (24 sectors = 12,288 bytes)
 ; File 4: BOOTLOG.TXT  = LBA 93..124 (32 sectors = 16,384 bytes)
-; File 5: ACCTUNE.COM  = LBA 125..138
-; File 6: README.TXT   = LBA 139..141
+; File 5: TUNED.BAT    = LBA 125
+; File 6: INSTALL.BAT  = LBA 126
 STA_LBA         equ 67
 STA_SECS        equ 2
 STA_BYTES       equ 1024
@@ -41,17 +39,12 @@ LOG_LBA         equ 93
 LOG_SECS        equ 32
 LOG_BYTES       equ 16384
 LOG_MAX_LINES   equ 204
+BAT_LBA         equ 125
 
 NUM_PROFILES    equ 48
-PROF_REC_LEN    equ 64
-
-; Profile flag bits
-FL_L1           equ 01h
-FL_L2           equ 02h
-FL_VGA          equ 08h
-FL_L1GATE       equ 20h                 ; Run sh_l2_gate with CPU L1 ON (486 KEN# burst!)
-FL_NOPAGE       equ 40h                 ; Test with 05h b4=0 (Page Mode OFF)
-FL_DIAG         equ 80h
+PROF_REC_LEN    equ 24
+PROF_NAME       equ 20
+PROF_CMD        equ 22
 
 ; Profile status codes
 ST_UNTESTED     equ 0
@@ -61,7 +54,6 @@ ST_PASS_R3      equ 3
 ST_FAIL         equ 4
 ST_LOCKED       equ 5
 ST_SKIP         equ 6
-ST_GATE_FAIL    equ 7                   ; Caught softly in D000h L2 Gate (DET = G#1..6)
 
 ; BSS layout past code/rodata inside 64 KB segment (04600h..0C0FFh)
 ; (04100h..044FFh in AUTOTUNE.IMG holds pristine FAT0 + ROOT0 sectors for self-heal)
@@ -69,36 +61,30 @@ PRISTINE_FAT0   equ 4100h               ; 512 bytes  (4100h..42FFh, file off 163
 PRISTINE_ROOT0  equ 4300h               ; 512 bytes  (4300h..44FFh, file off 16896)
 STATE_BUF       equ 4600h               ; 1024 bytes (4600h..49FFh)
 VERIFY_BUF      equ 4A00h               ; 512 bytes  (4A00h..4BFFh)
-D000_BAK        equ 4C00h               ; 1024 bytes (4C00h..4FFFh)
+BAT_BUF         equ 4C00h               ; 512 bytes
+COPY_BUF        equ 4E00h               ; 512 bytes
 RANK_IDX        equ 5000h               ; 48 bytes
 LOG_LINE_TMP    equ 5040h               ; 80 bytes
 TXT_BUF         equ 5100h               ; 12288 bytes (5100h..80FFh)
-LOG_BUF         equ 8100h               ; 8192 bytes  (8100h..A0FFh)
+LOG_BUF         equ 8100h               ; 16384 bytes (8100h..C0FFh)
 
-ST_HDR_MAGIC    equ 4600h               ; 6B 'ATST2',0
-ST_VER          equ 4606h               ; 1B (2)
+ST_HDR_MAGIC    equ 4600h               ; 6B 'ATST3',0
+ST_VER          equ 4606h               ; 1B (3)
 ST_PHASE        equ 4608h               ; 1B (1..3, 4=done)
 ST_CUR_IDX      equ 4609h               ; 1B (0..47)
 ST_IN_FLIGHT    equ 460Ah               ; 1B (0/1)
-ST_SRAM_OK      equ 460Bh               ; 1B (0/1/FFh)
 ST_CIRRUS_OK    equ 460Ch               ; 1B (0/1)
 ST_LAST_LOCK    equ 460Dh               ; 1B (FFh or 0..47)
 ST_LAST_LRND    equ 460Eh               ; 1B
-ST_D32_A        equ 4610h               ; 4B
-ST_D32_B        equ 4614h               ; 4B
-ST_ALIAS_MASK   equ 4618h               ; 4B
-ST_BASE_RAW     equ 461Ch               ; 4B
 ST_ARR_STAT     equ 4620h               ; 48B
 ST_ARR_DET      equ 4650h               ; 48B
 ST_ARR_SCORE    equ 4680h               ; 96B (48 words)
-ST_ARR_L2       equ 46E0h               ; 96B (48 words)
+ST_ARR_VRAM     equ 46E0h               ; 96B (48 words, tenths of MiB/s)
 ST_ARR_RAM      equ 4740h               ; 96B (48 words)
 ST_BOOT_CNT     equ 47A0h               ; 2B
 ST_LOG_CNT      equ 47A4h               ; 2B
-ST_G1_VEC       equ 47A8h               ; 24B (first L2 gate full 6-dword sample)
 ST_BOOT_REGS    equ 47C0h               ; 16B (boot snapshot of 00..1Ch)
-ST_ARR_M0       equ 4800h               ; 192B (48 dwords: per-profile M0 readback)
-ST_ARR_W1       equ 48C0h               ; 192B (48 dwords: per-profile W1 readback)
+ST_ARR_ISA      equ 4800h               ; 96B (48 words, thousands of reads/s)
 ST_CSUM         equ 49FEh               ; 2B (checksum over 511 words 4600h..49FDh)
 
 start:
@@ -120,9 +106,13 @@ start:
         int     21h
 
 dos_rm_ok:
+        ; The absolute scratch area is 20000h..7FFFFh, outside this COM segment.
         mov     ax, cs
-        cmp     ax, 1F00h
-        jbe     init_common
+        cmp     ax, 1000h
+        ja      .bad_memory
+        cmp     word [0002h], 8000h
+        jae     init_common
+.bad_memory:
         mov     dx, msg_high_err
         mov     ah, 09h
         int     21h
@@ -135,6 +125,30 @@ init_raw:
         mov     es, ax
 
 init_common:
+        mov     ax, 0040h
+        mov     es, ax
+        cmp     word [es:0013h], 512
+        jb      bad_hardware
+        push    cs
+        pop     es
+        mov     di, boot_reg_snap
+        mov     cx, 16
+        cmp     byte [is_dos], 1
+        je      .snapshot_dos
+        mov     si, 0080h
+        rep     movsb
+        jmp     .snapshot_ok
+.snapshot_dos:
+        mov     si, boot_reg_ids
+.snapshot_next:
+        lodsb
+        call    acc_rd
+        stosb
+        loop    .snapshot_next
+.snapshot_ok:
+        test    byte [boot_reg_snap + 3], 1
+        jnz     bad_hardware
+
         ; Set standard 80x25 16-color VGA text mode & hide cursor
         mov     ax, 0003h
         int     10h
@@ -142,93 +156,14 @@ init_common:
         mov     cx, 2000h
         int     10h
 
-        ; Snapshot all 16 key boot registers + board-preserved ACC2168 registers
-        mov     si, boot_reg_ids
-        mov     di, boot_reg_snap
-        mov     cx, 16
-.snap_lp:
-        mov     al, [si]
-        call    acc_rd
-        mov     [di], al
-        inc     si
-        inc     di
-        loop    .snap_lp
-
-        mov     al, 01h
-        call    acc_rd
-        mov     [stock_r01], al
-
-        mov     al, 02h
-        call    acc_rd
-        and     al, 3Bh
-        mov     [orig_r02], al
-
-        mov     al, 05h
-        call    acc_rd
-        and     al, 0FCh
-        or      al, 10h                 ; Page mode ON, /2 stock refresh
-        mov     [stock_r05], al
-
-        mov     al, 06h
-        call    acc_rd
-        mov     [stock_r06], al
-
-        mov     al, 07h
-        call    acc_rd
-        mov     [stock_r07], al
-
-        mov     al, 12h
-        call    acc_rd
-        and     al, 7Fh                 ; stock 2T Page RAS-to-CAS
-        mov     [stock_r12], al
-
-        mov     al, 18h
-        call    acc_rd
-        and     al, 8Ch
-        or      al, 20h
-        mov     [stock_r18], al
-
-        mov     al, 19h
-        call    acc_rd
-        and     al, 0F8h
-        mov     [stock_r19], al
-
         call    vga_probe
         mov     [cirrus_det], al
-
-        ; Save original D000:0000..03FF Shadow RAM once on startup
-        call    open_d000_rw
-        push    ds
-        mov     ax, 0D000h
-        mov     ds, ax
-        mov     ax, cs
-        mov     es, ax
-        xor     si, si
-        mov     di, D000_BAK
-        mov     cx, 0400h
-        rep     movsb
-        pop     ds
-
-        ; Verify D000:0000 Shadow RAM works via dry-run SH_NOP (AL=0)
-        call    stage_d000_kernel
-        mov     ax, 0D000h
-        mov     es, ax
-        mov     si, sh_code
-        xor     di, di
-        mov     cx, sh_code_end - sh_code
-        repe    cmpsb
-        je      d000_ok
-        jmp     fatal_d000
-
-d000_ok:
-        mov     ax, cs
-        mov     es, ax
-        xor     al, al
-        call    far [cs:d000_far_ptr]
-
-        ; Scrub chipset, L2, L1, and Cirrus VGA to safe stock BEFORE any disk I/O
         call    scrub_safe_state
+        cmp     byte [is_dos], 0
+        je      .load
+        call    init_dos_paths
 
+.load:
         ; Load or initialize AUTOTUNE.STA (and detect any reset from prior lockup)
         call    load_or_init_state
 
@@ -266,6 +201,15 @@ chk_boot_k:
         cmp     al, 'K'
         jne     main_loop
         call    skip_current_manual
+        jmp     main_loop
+
+bad_hardware:
+        mov     si, msg_hardware
+        call    bios_print_z
+        cmp     byte [is_dos], 0
+        je      halt_spin
+        mov     ax, 4C05h
+        int     21h
 
 ; ============================================================================
 ; Main Progressive 3-Round Loop
@@ -323,15 +267,16 @@ ml_elig_r1:
         ; Already tested in Round 1?
         cmp     byte [ST_ARR_STAT + bx], ST_UNTESTED
         jne     ml_advance_no_io
-
-        ; Check L2 presence gate (set by Profile #00)
-        test    byte [si], FL_L2
-        jz      ml_run_prof
-        cmp     byte [ST_SRAM_OK], 0
+        cmp     byte [cirrus_det], 0
         jne     ml_run_prof
+        cmp     word [si + 16], 00FFh
+        jne     .no_vga
+        cmp     word [si + 18], 00FFh
+        je      ml_run_prof
+.no_vga:
         mov     byte [ST_ARR_STAT + bx], ST_SKIP
-        mov     byte [ST_ARR_DET + bx], 0FEh
-        jmp     ml_save_and_next
+        mov     byte [ST_ARR_DET + bx], 0FFh
+        jmp     ml_advance_no_io
 
 ; ---- Execute eligible profile BX in Round [ST_PHASE] ----
 ml_run_prof:
@@ -383,14 +328,11 @@ ml_run_prof:
         mov     cx, 10                  ; ~550 ms floppy/Gotek settle before touching regs!
         call    wait_ticks_plain
 
-        ; 3) Dispatch Profile #00 (Hardware L2 Probe) vs #01..#47 (Stress+Bench)
+        ; #00 records the startup snapshot; #01..#47 run the stress suite.
         movzx   bx, byte [ST_CUR_IDX]
-        call    get_prof_ptr
-        test    byte [si], FL_DIAG
-        jz      .normal_prof
-
-        call    exec_profile_diag
-        call    log_event_diag_done
+        test    bl, bl
+        jnz     .normal_prof
+        mov     byte [ST_ARR_STAT], ST_PASS_R3
         jmp     .post_prof
 
 .normal_prof:
@@ -438,13 +380,6 @@ ml_run_prof:
         jmp     .post_prof
 
 .prof_failed:
-        cmp     al, 1
-        jne     .soft_stress_fail
-        mov     byte [ST_ARR_STAT + bx], ST_GATE_FAIL
-        mov     al, [last_gate_step]
-        mov     [ST_ARR_DET + bx], al
-        jmp     .post_prof
-.soft_stress_fail:
         mov     byte [ST_ARR_STAT + bx], ST_FAIL
         mov     ah, [ST_PHASE]
         shl     ah, 4
@@ -461,18 +396,13 @@ ml_run_prof:
         call    draw_dashboard
         jmp     main_loop
 
-ml_save_and_next:
-        inc     byte [ST_CUR_IDX]
-        call    commit_all_to_disk
-        call    draw_dashboard
-        jmp     main_loop
-
 ml_advance_no_io:
         inc     byte [ST_CUR_IDX]
         jmp     main_loop
 
 enter_done_view:
         call    scrub_safe_state
+        call    export_winner
         call    commit_all_to_disk
         mov     word [viewer_buf], TXT_BUF
         mov     word [viewer_len], TXT_BYTES
@@ -489,7 +419,6 @@ enter_done_view:
 
 clean_exit:
         call    scrub_safe_state
-        call    restore_d000_orig
         mov     ax, 0003h
         int     10h
         cmp     byte [is_dos], 1
@@ -509,21 +438,6 @@ exit_to_dos:
         mov     ax, 4C00h
         int     21h
 
-fatal_d000:
-        call    restore_d000_orig
-        mov     ax, 0003h
-        int     10h
-        mov     si, msg_d000_err
-        call    bios_print_z
-        cmp     byte [is_dos], 1
-        jne     halt_spin
-        mov     ax, 4C04h
-        int     21h
-
-; ============================================================================
-; Hardware Control: ACC2168, CPU L1, Cirrus VGA, and D000h Shadow RAM Kernel
-; ============================================================================
-
 acc_rd:
         cli
         out     0F2h, al
@@ -542,108 +456,6 @@ acc_wr:
         sti
         ret
 
-open_d000_rw:
-        mov     al, [orig_r02]
-        and     al, 0DFh                ; clear bit 5 (unlock shadow writes)
-        or      al, 04h                 ; set bit 2 (enable D000h 64K internal shadow RAM)
-        mov     ah, al
-        mov     al, 02h
-        call    acc_wr
-        ret
-
-restore_d000_orig:
-        call    open_d000_rw
-        push    ds
-        push    es
-        mov     ax, cs
-        mov     ds, ax
-        mov     ax, 0D000h
-        mov     es, ax
-        mov     si, D000_BAK
-        xor     di, di
-        mov     cx, 0400h
-        rep     movsb
-        pop     es
-        pop     ds
-        mov     al, 02h
-        mov     ah, [orig_r02]
-        call    acc_wr
-        ret
-
-stage_d000_kernel:
-        call    open_d000_rw
-        push    ds
-        push    es
-        mov     ax, cs
-        mov     ds, ax
-        mov     ax, 0D000h
-        mov     es, ax
-        mov     si, sh_code
-        xor     di, di
-        mov     cx, sh_code_end - sh_code
-        rep     movsb
-        mov     si, alias_tbl
-        mov     di, 0300h
-        mov     cx, 136
-        rep     movsb
-        pop     es
-        pop     ds
-        ret
-
-; ---- call_d000: invoke D000:0000 with AL=op, BL=r04, BH=r1e, CL=r1a, CH=l1g ----
-call_d000:
-        push    ds
-        push    es
-        push    bp
-        mov     [sh_arg_op], al
-        mov     [sh_arg_bx], bx
-        mov     [sh_arg_cx], cx
-        call    stage_d000_kernel
-
-        cli
-        mov     al, 8Dh                 ; mask NMI
-        out     70h, al
-        out     0EDh, al
-
-        ; Pause CPU L1 unless CH != 0 (FL_L1GATE 486 KEN# burst gate test!)
-        mov     eax, cr0
-        or      eax, 60000000h
-        cmp     byte [sh_arg_cx + 1], 0
-        je      .set_cr0
-        and     eax, 9FFFFFFFh
-.set_cr0:
-        mov     cr0, eax
-        wbinvd
-
-        mov     [saved_ss], ss
-        mov     [saved_sp], sp
-        mov     dx, 0D000h
-        mov     ss, dx
-        mov     sp, 03FEh
-        mov     es, dx
-        mov     al, [cs:sh_arg_op]
-        mov     bx, [cs:sh_arg_bx]
-        mov     cx, [cs:sh_arg_cx]
-        call    far [cs:d000_far_ptr]
-
-        mov     ss, [cs:saved_ss]
-        mov     sp, [cs:saved_sp]
-        mov     dx, cs
-        mov     ds, dx
-        mov     es, dx
-        mov     [sh_ret_al], al
-
-        mov     al, 0Dh                 ; unmask NMI
-        out     70h, al
-        out     0EDh, al
-        sti
-
-        pop     bp
-        pop     es
-        pop     ds
-        mov     al, [sh_ret_al]
-        ret
-
 l1_on:
         cli
         wbinvd
@@ -658,111 +470,34 @@ l1_on:
         sti
         ret
 
-l1_off:
-        cli
-        mov     eax, cr0
-        or      eax, 60000000h
-        mov     cr0, eax
-        wbinvd
-        push    es
-        mov     ax, 0040h
-        mov     es, ax
-        and     byte [es:00BBh], 7Fh
-        pop     es
-        sti
-        ret
-
-; ---- scrub_safe_state: return L2, ACC2168, L1, and Cirrus VGA to safe stock ----
 scrub_safe_state:
         pusha
-        ; Flush & turn L2 OFF cleanly from D000:0000 if L2 is active (or dirty)
-        mov     al, 03h                 ; SH_L2_FLUSH_OFF
-        xor     bx, bx
-        xor     cx, cx
-        call    call_d000
-
-        ; Restore all PB430 stock cacheless register values
-        mov     al, 01h
-        mov     ah, [stock_r01]
+        mov     si, safe_slots
+        mov     cx, 8
+.acc:
+        lodsb
+        mov     dl, al
+        call    acc_rd
+        and     al, [si]
+        or      al, [si + 1]
+        add     si, 2
+        mov     ah, al
+        mov     al, dl
         call    acc_wr
-
-        mov     al, 02h
-        mov     ah, [orig_r02]
-        or      ah, 04h
-        and     ah, 0BFh
-        call    acc_wr
-
-        mov     al, 04h
-        mov     ah, 54h
-        call    acc_wr
-
-        mov     al, 05h
-        mov     ah, [stock_r05]
-        call    acc_wr
-
-        mov     al, 06h
-        mov     ah, [stock_r06]
-        call    acc_wr
-
-        mov     al, 07h
-        mov     ah, [stock_r07]
-        call    acc_wr
-
-        mov     al, 0Bh
-        mov     ah, 05h
-        call    acc_wr
-
-        mov     al, 12h
-        mov     ah, [stock_r12]
-        call    acc_wr
-
-        mov     cx, 6
-        mov     bl, 0Ch
-.z_nc:
-        mov     al, bl
-        xor     ah, ah
-        call    acc_wr
-        inc     bl
-        loop    .z_nc
-
-        mov     al, 19h
-        mov     ah, [stock_r19]
-        call    acc_wr
-
-        mov     al, 18h
-        mov     ah, [stock_r18]
-        call    acc_wr
-
-        mov     al, 1Ah
-        mov     ah, 24h
-        call    acc_wr
-
-        mov     al, 1Dh
-        xor     ah, ah
-        call    acc_wr
-
-        mov     al, 1Eh
-        xor     ah, ah
-        call    acc_wr
-
-        ; Restore Cirrus CL-GD542x VLB to stock 2T I/O (SR16) and 50.1 MHz MCLK (SR1F)
+        loop    .acc
         cmp     byte [cirrus_det], 0
-        je      .vga_done
+        je      .l1
         mov     al, 16h
-        mov     bh, 3Fh
-        mov     bl, 0C0h                ; 2T VLB I/O (stock D8h upper bits)
+        mov     bx, 3FC0h
         call    vga_rmw
         mov     al, 1Fh
-        mov     bh, 0C0h
-        mov     bl, 1Ch                 ; 50.1 MHz stock MCLK
+        mov     bx, 0C01Ch
         call    vga_rmw
-.vga_done:
-        ; Keep CPU L1 ON during baseline UI & disk I/O
+.l1:
         call    l1_on
         popa
         ret
 
-; ---- vga_probe & vga_rmw (Cirrus CL-GD542x Sequencer 3C4h/3C5h) ----
 vga_probe:
         cli
         mov     dx, 03C4h
@@ -828,63 +563,14 @@ vga_rmw:
         ret
 
 ; ============================================================================
-; Profile #00 (Hardware L2 Diag) & Profiles #01..#47 Execution + Stress + Bench
+; Cacheless profile execution, stress and benchmarking
 ; ============================================================================
-
-exec_profile_diag:
-        mov     word [cur_step_str], msg_step_dg
-        call    update_step_banner
-
-        ; Set POST-exact registers for EKH probe (1Dh=00, 1Eh=00, 02h b6=0, 0Bh=15h)
-        mov     al, 02h
-        mov     ah, [orig_r02]
-        and     ah, 9Fh
-        or      ah, 04h
-        call    acc_wr
-        mov     al, 1Dh
-        xor     ah, ah
-        call    acc_wr
-        mov     al, 1Eh
-        xor     ah, ah
-        call    acc_wr
-        mov     al, 0Bh
-        mov     ah, 15h
-        call    acc_wr
-
-        mov     al, 01h                 ; SH_DIAG
-        xor     bx, bx
-        xor     cx, cx
-        call    call_d000
-
-        ; Copy D32_A, D32_B, and 17-bit alias_mask out of D000:0390..039B
-        push    ds
-        mov     ax, 0D000h
-        mov     ds, ax
-        mov     eax, [0390h]
-        mov     [cs:ST_D32_A], eax
-        mov     eax, [0394h]
-        mov     [cs:ST_D32_B], eax
-        mov     eax, [0398h]
-        mov     [cs:ST_ALIAS_MASK], eax
-        pop     ds
-
-        ; Determine if SRAM chips are physically installed (not floating FFFFFFFFh)
-        mov     byte [ST_SRAM_OK], 1
-        cmp     dword [ST_D32_A], 0FFFFFFFFh
-        jne     .sram_done
-        cmp     dword [ST_D32_B], 0FFFFFFFFh
-        jne     .sram_done
-        mov     byte [ST_SRAM_OK], 0
-.sram_done:
-        mov     byte [ST_ARR_STAT + 0], ST_PASS_R3
-        mov     byte [ST_ARR_DET + 0], 0
-        ret
 
 ; ---- exec_profile_test: apply profile BX, run 6-stage progressive stress + bench ----
 ; Returns AL = 0 (PASS), 1..6 (FAIL subtest code), or 0FEh (user key interrupt)
 exec_profile_test:
         movzx   bx, byte [ST_CUR_IDX]
-        call    get_prof_ptr            ; SI = 64-byte profile struct
+        call    get_prof_ptr
 
         ; Determine progressive iteration counts from ST_PHASE (1, 2, or 3)
         mov     word [stress_passes], 2
@@ -902,177 +588,42 @@ exec_profile_test:
         mov     word [bench_ticks], 8   ; ~440 ms high-precision final pass
 .iters_set:
 
-        ; ---- Subtest 1: Apply Hardware Settings (+ D000h L2 Soft Gate) ----
+        ; ---- Subtest 1: Apply boot-relative ACCTUNE masks and check timer I/O ----
         mov     word [cur_step_str], msg_step1
         call    update_step_banner
-
-        ; Byte 1: r01_ovr (00h = stock_r01)
-        mov     ah, [si + 1]
-        cmp     ah, 0
-        jne     .w_01
-        mov     ah, [stock_r01]
-.w_01:
-        mov     al, 01h
+        mov     di, profile_slots
+        mov     cx, 8
+.apply:
+        movzx   bx, byte [di + 1]
+        mov     ah, [ST_BOOT_REGS + bx]
+        and     ah, [si]
+        or      ah, [si + 1]
+        mov     al, [di]
         call    acc_wr
-
-        ; Byte 3: r06_ovr (00h = stock_r06)
-        mov     ah, [si + 3]
-        cmp     ah, 0
-        jne     .w_06
-        mov     ah, [stock_r06]
-.w_06:
-        mov     al, 06h
-        call    acc_wr
-
-        ; Byte 4: r07_ovr (00h = stock_r07, else merge low 5 bits)
-        mov     ah, [stock_r07]
-        cmp     byte [si + 4], 0
-        je      .w_07
-        and     ah, 0E0h
-        or      ah, [si + 4]
-.w_07:
-        mov     al, 07h
-        call    acc_wr
-
-        ; Byte 5: r0b
-        mov     al, 0Bh
-        mov     ah, [si + 5]
-        call    acc_wr
-
-        ; Byte 6: r12_or (80h = 3T Page RAS-to-CAS)
-        mov     ah, [stock_r12]
-        or      ah, [si + 6]
-        mov     al, 12h
-        call    acc_wr
-
-        ; Byte 7: r18_bits (00h = RA-, 20h = RA+, 23h = /R8 /BR4 /AT- on #02)
-        mov     ah, [stock_r19]
-        test    byte [si + 7], 02h
-        jz      .w_19
-        or      ah, 03h                 ; /BR4 when BR bit set
-.w_19:
-        mov     al, 19h
-        call    acc_wr
-
-        mov     ah, [stock_r18]
-        and     ah, 8Ch
-        or      ah, [si + 7]
-        mov     al, 18h
-        call    acc_wr
-
-        ; 05h: FL_NOPAGE clears bit 4; FL_VGA (#02) sets /R8 (02h)
-        mov     ah, [stock_r05]
-        test    byte [si], FL_NOPAGE
-        jz      .chk_05_r8
-        and     ah, 0EFh                ; disable Page Mode!
-.chk_05_r8:
-        test    byte [si], FL_VGA
-        jz      .w_05
-        or      ah, 02h                 ; /R8 on #02 reference winner
-.w_05:
-        mov     al, 05h
-        call    acc_wr
-
-        ; Cirrus VLB settings if profile has FL_VGA (#02) and Cirrus present
-        test    byte [si], FL_VGA
-        jz      .vga_applied
+        add     si, 2
+        add     di, 2
+        loop    .apply
         cmp     byte [cirrus_det], 0
-        je      .vga_applied
+        je      .isa
         mov     al, 16h
+        mov     bl, 0C0h
+        and     bl, [si]
+        or      bl, [si + 1]
         mov     bh, 3Fh
-        mov     bl, 00h                 ; 1T /VIO
-        call    vga_rmw
-        mov     al, 1Fh
-        mov     bh, 0C0h
-        mov     bl, 20h                 ; 57.3 MHz /VM57
-        call    vga_rmw
-.vga_applied:
-
-        ; Apply L2 (if FL_L2) via D000:0000 Tag-Init + Soft Gate, else set 04h directly
-        test    byte [si], FL_L2
-        jz      .no_l2
-
-        mov     al, [orig_r02]
-        and     al, 0DFh
-        or      al, 44h                 ; b6=1 CacheAttr, b2=1 D000h Shadow
-        mov     ah, al
-        mov     al, 02h
-        call    acc_wr
-
-        mov     al, 0Ch
-        mov     ah, 0Bh
-        call    acc_wr
-        mov     al, 0Dh
-        mov     ah, 40h
-        call    acc_wr
-        mov     al, 0Eh
-        mov     ah, 0Ch
-        call    acc_wr
-        mov     al, 0Fh
-        mov     ah, 80h
-        call    acc_wr
-        mov     al, 10h
-        xor     ah, ah
-        call    acc_wr
-        mov     al, 11h
-        xor     ah, ah
-        call    acc_wr
-
-        ; Select 1Dh from r1e[1:0] (00->7Fh 32K, 01->FCh 128K, 10->FEh 64K, 11->F8h 256K)
-        mov     dl, [si + 9]
-        and     dl, 03h
-        mov     ah, 0FCh
-        cmp     dl, 00h
-        jne     .chk_1d_64
-        mov     ah, 7Fh
-        jmp     .w_1d
-.chk_1d_64:
-        cmp     dl, 02h
-        jne     .chk_1d_256
-        mov     ah, 0FEh
-        jmp     .w_1d
-.chk_1d_256:
-        cmp     dl, 03h
-        jne     .w_1d
-        mov     ah, 0F8h
-.w_1d:
-        mov     al, 1Dh
-        call    acc_wr
-
-        mov     bl, [si + 2]            ; target r04 (with b0=1)
-        mov     bh, [si + 9]            ; target r1e
-        mov     cl, [si + 8]            ; target r1a_norm (24h, A4h, 04h, 20h...)
-        mov     ch, 0
-        test    byte [si], FL_L1GATE
-        jz      .do_d000_l2
-        mov     ch, 1
-.do_d000_l2:
         push    si
-        mov     al, 02h                 ; SH_L2_ON_AND_GATE
-        call    call_d000
+        call    vga_rmw
         pop     si
-        push    ax
-        call    save_gate_snapshot
-        pop     ax
-        cmp     al, 0
-        je      .set_l1_mode
-        mov     [last_gate_step], al
-        call    log_event_gate_mismatch
-        mov     al, 1                   ; Subtest 1 FAIL: L2 Soft Gate mismatch!
+        mov     al, 1Fh
+        mov     bl, 1Ch
+        and     bl, [si + 2]
+        or      bl, [si + 3]
+        mov     bh, 0C0h
+        call    vga_rmw
+.isa:
+        call    stress_isa
+        jnc     .subtest2
+        mov     al, 1
         ret
-
-.no_l2:
-        mov     al, 04h
-        mov     ah, [si + 2]            ; cacheless r04 (b0=0)
-        call    acc_wr
-
-.set_l1_mode:
-        test    byte [si], FL_L1
-        jz      .want_l1_off
-        call    l1_on
-        jmp     .subtest2
-.want_l1_off:
-        call    l1_off
 
         ; ---- Subtest 2: 384 KB Burst + Mixed-Width RMW Stress (2000h..7000h) ----
 .subtest2:
@@ -1192,6 +743,29 @@ exec_profile_test:
 ; Stress & Benchmark Kernels
 ; ============================================================================
 
+; Latch PIT channel 0 without changing its mode or programming a DMA channel.
+stress_isa:
+        xor     bx, bx
+        mov     cx, 512
+.check:
+        pushf
+        cli
+        xor     al, al
+        out     43h, al
+        in      al, 40h
+        mov     ah, al
+        in      al, 40h
+        popf
+        cmp     ax, dx
+        je      .same
+        inc     bx
+.same:
+        mov     dx, ax
+        in      al, 61h
+        loop    .check
+        cmp     bx, 2
+        ret
+
 ; ---- stress_burst_384k: write + RMW + verify 384 KB (2000h..7000h) ----
 ; Input: EDX = seed. Returns CF=1 on any bit mismatch.
 stress_burst_384k:
@@ -1294,13 +868,13 @@ stress_burst_384k:
         stc
         ret
 
-; ---- stress_evict_and_raw: 128K/256K L2 tag thrash + cross-page Posted-Write RAW ----
+; ---- stress_evict_and_raw: 128K/256K strides + cross-page read-after-write ----
 stress_evict_and_raw:
         push    ds
         push    es
         mov     ax, 2000h
         mov     ds, ax
-        mov     ax, 4000h               ; +128 KB (same 128K L2 index, different tag!)
+        mov     ax, 4000h               ; +128 KB stride
         mov     es, ax
         xor     esi, esi
         mov     cx, 1000h               ; 4,096 lines x 16B = full 64 KB index sweep
@@ -1516,15 +1090,15 @@ verify_lfsr_384k:
         stc
         ret
 
-; ---- run_benchmarks: measure 64K Cache R/W, 384K DRAM R/W, and VLB VRAM MB/s ----
+; ---- Measure ISA I/O, 384 KB DRAM streaming R/W and VLB VRAM R/W ----
 ; Formula: rate_x10 (0.1 MiB/s) = (blocks_4k * 71119) / (ticks * 100000)
 run_benchmarks:
         push    ds
         push    es
 
-        ; 1) 64 KB Cache-Resident R/W (2000:0000..FFFF -> misses 16K L1, hits 128K L2!)
+        ; 1) Port 61h reads, in blocks of 256.
         xor     ax, ax
-        mov     si, lbl_b64
+        mov     si, lbl_bisa
         call    update_live_hw
         call    pulse_hb
         mov     cx, [bench_ticks]
@@ -1532,39 +1106,30 @@ run_benchmarks:
         mov     ebx, eax
         movzx   edx, cx
         add     ebx, edx                ; EBX = target end tick
-        xor     ebp, ebp                ; EBP = 4 KB blocks transferred
-        mov     ax, 2000h
-        mov     ds, ax
+        xor     ebp, ebp
         mov     ax, 0040h
         mov     es, ax
-        xor     si, si
-.b64_blk:
-        mov     cx, 128                 ; 128 * 32B = 4,096 bytes per block
-.b64_in:
-        mov     eax, [si]
-        mov     edx, [si + 4]
-        mov     [si + 8], eax
-        mov     [si + 12], edx
-        mov     eax, [si + 16]
-        mov     edx, [si + 20]
-        mov     [si + 24], eax
-        mov     [si + 28], edx
-        add     si, 32
-        dec     cx
-        jnz     .b64_in
+.isa_blk:
+        mov     cx, 64
+.isa_in:
+        in      al, 61h
+        in      al, 61h
+        in      al, 61h
+        in      al, 61h
+        loop    .isa_in
         inc     ebp
         cmp     [es:006Ch], ebx
-        jb      .b64_blk
+        jb      .isa_blk
 
-        mov     ax, cs
-        mov     ds, ax
-        mov     eax, ebp
+        imul    eax, ebp, 4661          ; 256 * 18.2065 BIOS ticks/sec
         movzx   ecx, word [bench_ticks]
-        call    blocks_to_mbs10
-        mov     [tmp_l2_mbs], ax
+        imul    ecx, ecx, 1000
+        xor     edx, edx
+        div     ecx
+        mov     [tmp_isa_kops], ax
 
-        ; 2) 384 KB DRAM-Streaming R/W (cycles 2000h..7000h -> misses 128K L2 too!)
-        mov     ax, [tmp_l2_mbs]
+        ; 2) 384 KB DRAM streaming R/W (cycles 2000h..7000h).
+        xor     ax, ax
         mov     si, lbl_b384
         call    update_live_hw
         call    pulse_hb
@@ -1614,7 +1179,7 @@ run_benchmarks:
         call    blocks_to_mbs10
         mov     [tmp_ram_mbs], ax
 
-        ; 3) VLB VRAM Write (BA00:0000..0FFF, 2 ticks in R1/R2, 4 ticks in R3)
+        ; 3) VLB VRAM R/W through the off-screen text aperture.
         mov     ax, [tmp_ram_mbs]
         mov     si, lbl_bvlb
         call    update_live_hw
@@ -1639,10 +1204,10 @@ run_benchmarks:
         xor     si, si
         mov     cx, 256                 ; 256 * 16B = 4,096 bytes
 .bv_in:
-        mov     [si], eax
-        mov     [si + 4], eax
-        mov     [si + 8], eax
-        mov     [si + 12], eax
+        mov     edx, [si]
+        mov     [si + 4], edx
+        mov     edx, [si + 8]
+        mov     [si + 12], edx
         add     si, 16
         dec     cx
         jnz     .bv_in
@@ -1661,47 +1226,38 @@ run_benchmarks:
         ; Store speeds & compute Composite % Score vs #01 Stock Baseline
         movzx   bx, byte [ST_CUR_IDX]
         shl     bx, 1
-        mov     ax, [tmp_l2_mbs]
-        mov     [ST_ARR_L2 + bx], ax
+        mov     ax, [tmp_isa_kops]
+        mov     [ST_ARR_ISA + bx], ax
+        mov     ax, [tmp_vram_mbs]
+        mov     [ST_ARR_VRAM + bx], ax
         mov     ax, [tmp_ram_mbs]
         mov     [ST_ARR_RAM + bx], ax
 
-        ; raw = 50*l2 + 35*ram + 15*vram
-        movzx   eax, word [tmp_l2_mbs]
-        imul    eax, eax, 50
-        movzx   edx, word [tmp_ram_mbs]
-        imul    edx, edx, 35
-        add     eax, edx
-        movzx   edx, word [tmp_vram_mbs]
-        imul    edx, edx, 15
-        add     eax, edx
-        jnz     .raw_nz
-        inc     eax
-.raw_nz:
-        cmp     byte [ST_CUR_IDX], 1
-        jne     .calc_pct
-        mov     [ST_BASE_RAW], eax
-        mov     word [ST_ARR_SCORE + bx], 1000  ; #01 Stock = 100.0%
-        jmp     .bench_done
-
-.calc_pct:
-        mov     ecx, [ST_BASE_RAW]
-        cmp     ecx, 0
-        jne     .have_base
-        mov     [ST_BASE_RAW], eax
-        mov     ecx, eax
-.have_base:
-        imul    eax, eax, 1000
-        mov     edx, ecx
-        shr     edx, 1
-        add     eax, edx
-        xor     edx, edx
-        div     ecx
-        mov     [ST_ARR_SCORE + bx], ax
-
-.bench_done:
+        ; Normalize each metric to the same-round #01 result before weighting.
+        xor     bp, bp
+        movzx   eax, word [ST_ARR_RAM + bx]
+        movzx   ecx, word [ST_ARR_RAM + 2]
+        imul    eax, eax, 600
+        call    .ratio
+        movzx   eax, word [ST_ARR_VRAM + bx]
+        movzx   ecx, word [ST_ARR_VRAM + 2]
+        imul    eax, eax, 250
+        call    .ratio
+        movzx   eax, word [ST_ARR_ISA + bx]
+        movzx   ecx, word [ST_ARR_ISA + 2]
+        imul    eax, eax, 150
+        call    .ratio
+        mov     [ST_ARR_SCORE + bx], bp
         pop     es
         pop     ds
+        ret
+.ratio:
+        test    ecx, ecx
+        jz      .ratio_done
+        xor     edx, edx
+        div     ecx
+        add     bp, ax
+.ratio_done:
         ret
 
 ; EAX = blocks, ECX = ticks -> AX = (blocks * 71119) / (ticks * 100000)
@@ -1783,293 +1339,7 @@ wait_ticks_abortable:
         ret
 
 ; ============================================================================
-; Self-Contained Position-Independent D000:0000 Shadow RAM Kernel
-; ============================================================================
-; Fixed D000h layout:
-;   0000h..027Fh: sh_code
-;   0280h..0307h: alias_tbl (136 bytes)
-;   0310h..031Bh: diag_d32_a(4), diag_d32_b(4), alias_mask(4)
-;   0320h..0327h: gate_fail_step(1), pad(3), gate_bad_val(4)
-;   03FEh:        top of D000h stack
-sh_code:
-        cmp     al, 00h
-        jne     sh_chk_diag
-        xor     al, al
-        retf
-
-sh_chk_diag:
-        cmp     al, 01h
-        je      sh_do_diag
-        cmp     al, 02h
-        je      sh_l2_gate
-        jmp     sh_l2_off
-
-; ---- AL=01h: POST-exact EKH Data SRAM & A2..A18 Pin Alias Probe ----
-; ZERO stack CALL/RET instructions while EKH is active!
-sh_do_diag:
-        mov     al, 04h
-        out     0F2h, al
-        out     0EDh, al
-        mov     al, 33h
-        out     0F3h, al
-        out     0EDh, al
-
-        mov     al, 1Ah
-        out     0F2h, al
-        out     0EDh, al
-        mov     al, 0B4h
-        out     0F3h, al
-        out     0EDh, al
-
-        mov     ax, 4000h
-        mov     ds, ax
-        xor     si, si
-        mov     eax, 0A55A3CC3h
-        mov     [si], eax
-        mov     si, 0010h
-        mov     eax, 5AA5C33Ch
-        mov     [si], eax
-        xor     si, si
-        mov     eax, [si]
-        mov     [es:0390h], eax
-
-        mov     si, 0020h
-        mov     eax, 5AA5C33Ch
-        mov     [si], eax
-        mov     si, 0030h
-        mov     eax, 0A55A3CC3h
-        mov     [si], eax
-        mov     si, 0020h
-        mov     eax, [si]
-        mov     [es:0394h], eax
-
-        mov     si, 0040h
-        mov     eax, 33BB55AAh
-        mov     [si], eax
-        mov     si, 0050h
-        mov     eax, 0CC44AA55h
-        mov     [si], eax
-        mov     si, 0040h
-        mov     edx, [si]               ; EDX = reference readback
-
-        xor     ebp, ebp                ; EBP = 17-bit alias bitmask (b0=A2..b16=A18)
-        mov     bx, 0300h
-        xor     cx, cx                  ; CX = 0..16
-.al_lp:
-        mov     ax, [es:bx]
-        mov     ds, ax
-        mov     si, [es:bx + 2]
-        mov     dword [si], 33BB55AAh
-        mov     ax, [es:bx + 4]
-        mov     ds, ax
-        mov     si, [es:bx + 6]
-        mov     dword [si], 0CC44AA55h
-        mov     ax, [es:bx]
-        mov     ds, ax
-        mov     si, [es:bx + 2]
-        mov     eax, [si]
-        cmp     eax, edx
-        je      .al_ok
-        mov     eax, 1
-        shl     eax, cl
-        or      ebp, eax
-.al_ok:
-        add     bx, 8
-        inc     cx
-        cmp     cx, 17
-        jb      .al_lp
-
-        mov     [es:0398h], ebp
-
-        ; Disable L2 & EKH inline before RETF
-        mov     al, 04h
-        out     0F2h, al
-        out     0EDh, al
-        mov     al, 54h
-        out     0F3h, al
-        out     0EDh, al
-
-        mov     al, 1Ah
-        out     0F2h, al
-        out     0EDh, al
-        mov     al, 24h
-        out     0F3h, al
-        out     0EDh, al
-        xor     al, al
-        retf
-
-; ---- AL=02h: Enable L2 (BL=r04, BH=r1e, CL=r1a_norm, CH=l1gate), 512K Tag Init, & Gate ----
-sh_l2_gate:
-        mov     [es:039Ch], cx          ; [039Ch]=r1a_norm, [039Dh]=l1gate
-        mov     [es:039Eh], bx          ; [039Eh]=r04,      [039Fh]=r1e
-
-        ; Seed DRAM test vectors while L2 is still OFF
-        mov     ax, 4000h
-        mov     ds, ax
-        mov     dword [0000h], 11223344h
-        mov     dword [0004h], 55667788h
-        mov     dword [0008h], 99AABBCCh
-        mov     dword [000Ch], 0DDEEFF00h
-        mov     ax, 6000h
-        mov     ds, ax
-        mov     dword [0000h], 0CAFEBABEh
-        mov     dword [0004h], 0FEDCBA98h
-        wbinvd
-
-        ; Keep 1Eh b5=0 (WT) during EKM 512K tag-init sweep (PB430 BIOS F000:977D)!
-        mov     ah, bh
-        and     ah, 0DFh
-        mov     al, 1Eh
-        call    sh_wr
-        mov     ah, [es:039Ch]
-        and     ah, 0E7h
-        or      ah, 08h
-        mov     al, 1Ah
-        call    sh_wr
-        mov     al, 04h
-        mov     ah, bl
-        call    sh_wr
-
-        ; Sweep all 512 KB (0000h..7000h) so every tag & line is clean & valid
-        cld
-        xor     dx, dx
-.sw1:
-        mov     ds, dx
-        mov     cx, 4000h
-        xor     si, si
-        rep     lodsd
-        add     dx, 1000h
-        cmp     dx, 8000h
-        jb      .sw1
-
-        ; Enable target WT/WB policy (1Eh) and switch 1Ah to Normal Tag Compare!
-        mov     al, 1Eh
-        mov     ah, [es:039Fh]
-        call    sh_wr
-        mov     al, 1Ah
-        mov     ah, [es:039Ch]
-        call    sh_wr
-        wbinvd
-
-        ; Capture ALL 6 live-tag readback dwords into D000:03A0..03B7 first!
-        mov     ax, 6000h
-        mov     ds, ax
-        mov     eax, [0000h]            ; [0] H0: Tag HIT (exp CAFEBABEh)
-        mov     [es:03A0h], eax
-        wbinvd
-
-        mov     ax, 4000h
-        mov     ds, ax
-        mov     eax, [0000h]            ; [1] M0: Tag MISS + Fill (exp 11223344h)
-        mov     [es:03A4h], eax
-        mov     eax, [0004h]            ; [2] W1: Word 1 of line (exp 55667788h)
-        mov     [es:03A8h], eax
-        wbinvd
-
-        mov     ax, 6000h
-        mov     ds, ax
-        mov     eax, [0000h]            ; [3] M1: Tag replacement back (exp CAFEBABEh)
-        mov     [es:03ACh], eax
-        wbinvd
-
-        mov     dword [0000h], 87654321h
-        wbinvd
-        mov     eax, [0000h]            ; [4] WR: Write-hit readback (exp 87654321h)
-        mov     [es:03B0h], eax
-        wbinvd
-
-        mov     ax, 4000h
-        mov     ds, ax
-        mov     eax, [0000h]            ; evict dirty WB line at 6000:0000 out to DRAM!
-        wbinvd
-        mov     ax, 6000h
-        mov     ds, ax
-        mov     eax, [0000h]            ; [5] EV: Post-eviction readback (exp 87654321h)
-        mov     [es:03B4h], eax
-
-        ; Verify all 6 captured dwords; return exact 1..6 failing index on mismatch!
-        mov     al, 1
-        cmp     dword [es:03A0h], 0CAFEBABEh
-        jne     .gate_bad
-        mov     al, 2
-        cmp     dword [es:03A4h], 11223344h
-        jne     .gate_bad
-        mov     al, 3
-        cmp     dword [es:03A8h], 55667788h
-        jne     .gate_bad
-        mov     al, 4
-        cmp     dword [es:03ACh], 0CAFEBABEh
-        jne     .gate_bad
-        mov     al, 5
-        cmp     dword [es:03B0h], 87654321h
-        jne     .gate_bad
-        mov     al, 6
-        cmp     dword [es:03B4h], 87654321h
-        jne     .gate_bad
-
-        xor     al, al                  ; Gate PASSED! Leave L2 ON in target mode!
-        retf
-
-.gate_bad:
-        push    ax
-        call    sh_flush_core
-        pop     ax
-        retf
-
-; ---- AL=03h: Cleanly flush dirty WB lines (if L2 ON) & disable L2 ----
-sh_l2_off:
-        call    sh_flush_core
-        xor     al, al
-        retf
-
-sh_flush_core:
-        mov     al, 04h
-        out     0F2h, al
-        out     0EDh, al
-        in      al, 0F3h
-        test    al, 01h
-        jz      .already_off
-
-        mov     al, 1Ah
-        mov     ah, 2Ch
-        call    sh_wr
-
-        cld
-        xor     dx, dx
-.sw_off:
-        mov     ds, dx
-        mov     cx, 4000h
-        xor     si, si
-        rep     lodsd
-        add     dx, 1000h
-        cmp     dx, 8000h
-        jb      .sw_off
-
-.already_off:
-        mov     al, 1Eh
-        xor     ah, ah
-        call    sh_wr
-        mov     al, 04h
-        mov     ah, 54h
-        call    sh_wr
-        mov     al, 1Ah
-        mov     ah, 24h
-        call    sh_wr
-        ret
-
-sh_wr:
-        out     0F2h, al
-        out     0EDh, al
-        mov     al, ah
-        out     0F3h, al
-        out     0EDh, al
-        ret
-sh_code_end:
-
-; ============================================================================
-; Persistent State & Human-Readable RESULTS.TXT Formatting + Floppy I/O
-; ============================================================================
-
+; Persistent state checksum
 calc_state_csum:
         mov     si, STATE_BUF
         mov     cx, 511                 ; words 0..510 (bytes 0..1021)
@@ -2098,12 +1368,12 @@ init_fresh_state:
         call    clear_log_buf
 
         mov     dword [ST_HDR_MAGIC], 54535441h ; 'ATST'
-        mov     word [ST_HDR_MAGIC + 4], 0032h  ; '2', 0
-        mov     byte [ST_VER], 2
+        mov     word [ST_HDR_MAGIC + 4], 0033h
+        mov     byte [ST_VER], 3
+        mov     byte [export_status], 0
         mov     byte [ST_PHASE], 1
         mov     byte [ST_CUR_IDX], 0
         mov     byte [ST_IN_FLIGHT], 0
-        mov     byte [ST_SRAM_OK], 0FFh
         mov     al, [cirrus_det]
         mov     [ST_CIRRUS_OK], al
         mov     byte [ST_LAST_LOCK], 0FFh
@@ -2113,6 +1383,9 @@ init_fresh_state:
         call    log_event_str
         call    calc_state_csum
         mov     [ST_CSUM], ax
+        call    build_no_winner
+        call    clear_floppy_batch
+        jc      disk_failure
         ret
 
 clear_log_buf:
@@ -2155,6 +1428,8 @@ load_or_init_state:
         cmp     byte [VERIFY_BUF + 96], 'R'     ; Entry 3: RESULTS.TXT
         jne     .heal_fresh
         cmp     byte [VERIFY_BUF + 128], 'B'    ; Entry 4: BOOTLOG.TXT
+        jne     .heal_fresh
+        cmp     byte [VERIFY_BUF + 160], 'T'    ; Entry 5: TUNED.BAT
         je      .rd_raw_sta
 .heal_fresh:
         call    restore_fat12_hdrs
@@ -2217,11 +1492,6 @@ load_or_init_state:
         jmp     .validate
 
 .dos_prealloc:
-        call    init_fresh_state
-        call    dos_create_prealloc_files
-        call    commit_all_to_disk
-        ret
-
 .fresh:
         call    init_fresh_state
         call    commit_all_to_disk
@@ -2230,11 +1500,16 @@ load_or_init_state:
 .validate:
         cmp     dword [ST_HDR_MAGIC], 54535441h
         jne     .fresh
-        cmp     word [ST_HDR_MAGIC + 4], 0032h
+        cmp     word [ST_HDR_MAGIC + 4], 0033h
         jne     .fresh
         call    calc_state_csum
         cmp     ax, [ST_CSUM]
         jne     .fresh
+
+        mov     si, ST_BOOT_REGS
+        mov     di, boot_reg_snap
+        mov     cx, 16
+        rep     movsb
 
         ; Valid saved state! Increment boot counter & check if prior run LOCKED!
         inc     word [ST_BOOT_CNT]
@@ -2282,9 +1557,11 @@ commit_all_to_disk:
         mov     ax, STA_LBA
         mov     bx, STATE_BUF
         call    raw_write_and_verify
+        jc      disk_failure
         mov     ax, STA_LBA + 1
         mov     bx, STATE_BUF + 512
         call    raw_write_and_verify
+        jc      disk_failure
 
         ; Write RESULTS.TXT (24 sectors) + read-back verify last sector
         mov     cx, TXT_SECS
@@ -2294,6 +1571,7 @@ commit_all_to_disk:
         push    cx
         mov     ax, bp
         call    raw_write_sec
+        jc      disk_failure
         inc     bp
         add     bx, 512
         pop     cx
@@ -2321,6 +1599,7 @@ commit_all_to_disk:
         push    cx
         mov     ax, bp
         call    raw_write_sec
+        jc      disk_failure
         inc     bp
         add     bx, 512
         pop     cx
@@ -2329,123 +1608,47 @@ commit_all_to_disk:
         mov     ax, TXT_LBA + TXT_SECS - 1
         mov     bx, VERIFY_BUF
         call    raw_read_sec
+        jc      disk_failure
+        mov     si, TXT_BUF + TXT_BYTES - 512
+        mov     di, VERIFY_BUF
+        mov     cx, 512
+        repe    cmpsb
+        jne     disk_failure
         popa
         ret
 
 .dos_commit:
-        mov     dx, fn_sta
-        mov     ax, 3D02h
-        int     21h
-        jc      .dos_recreate
-        mov     bx, ax
-        mov     dx, STATE_BUF
-        mov     cx, STA_BYTES
-        mov     ah, 40h
-        int     21h
-        mov     ah, 68h
-        int     21h
-        mov     ah, 3Eh
-        int     21h
-
-        mov     dx, fn_sta
-        mov     ax, 3D00h
-        int     21h
-        jc      .dos_txt
-        mov     bx, ax
-        mov     dx, VERIFY_BUF
-        mov     cx, 512
-        mov     ah, 3Fh
-        int     21h
-        mov     ah, 3Eh
-        int     21h
-
-.dos_txt:
-        mov     dx, fn_txt
-        mov     ax, 3D02h
-        int     21h
-        jc      .dos_log
-        mov     bx, ax
-        mov     dx, TXT_BUF
-        mov     cx, TXT_BYTES
-        mov     ah, 40h
-        int     21h
-        mov     ah, 68h
-        int     21h
-        mov     ah, 3Eh
-        int     21h
-
-.dos_log:
-        mov     dx, fn_log
-        mov     ax, 3D02h
-        int     21h
-        jc      .dos_done
-        mov     bx, ax
-        mov     dx, LOG_BUF
-        mov     cx, LOG_BYTES
-        mov     ah, 40h
-        int     21h
-        mov     ah, 68h
-        int     21h
-        mov     ah, 3Eh
-        int     21h
-        jmp     .dos_done
-
-.dos_recreate:
-        call    dos_create_prealloc_files
-        jmp     .dos_commit
-
-.dos_done:
+        call    dos_commit_state
         popa
         ret
 
-dos_create_prealloc_files:
+dos_commit_state:
         mov     dx, fn_sta
-        xor     cx, cx
-        mov     ah, 3Ch
-        int     21h
-        jc      .dcp_txt
-        mov     bx, ax
-        mov     dx, STATE_BUF
+        mov     si, STATE_BUF
         mov     cx, STA_BYTES
-        mov     ah, 40h
-        int     21h
-        mov     ah, 68h
-        int     21h
-        mov     ah, 3Eh
-        int     21h
-.dcp_txt:
-        call    build_results_txt
+        call    dos_update_file
+        jc      disk_failure
         mov     dx, fn_txt
-        xor     cx, cx
-        mov     ah, 3Ch
-        int     21h
-        jc      .dcp_log
-        mov     bx, ax
-        mov     dx, TXT_BUF
+        mov     si, TXT_BUF
         mov     cx, TXT_BYTES
-        mov     ah, 40h
-        int     21h
-        mov     ah, 68h
-        int     21h
-        mov     ah, 3Eh
-        int     21h
-.dcp_log:
+        call    dos_update_file
+        jc      disk_failure
         mov     dx, fn_log
-        xor     cx, cx
-        mov     ah, 3Ch
-        int     21h
-        jc      .dcp_ret
-        mov     bx, ax
-        mov     dx, LOG_BUF
+        mov     si, LOG_BUF
         mov     cx, LOG_BYTES
-        mov     ah, 40h
-        int     21h
-        mov     ah, 68h
-        int     21h
-        mov     ah, 3Eh
-        int     21h
-.dcp_ret:
+        call    dos_update_file
+        jc      disk_failure
         ret
+
+disk_failure:
+        mov     ax, 0003h
+        int     10h
+        mov     si, msg_disk_failure
+        call    bios_print_z
+        cmp     byte [is_dos], 0
+        je      halt_spin
+        mov     ax, 4C06h
+        int     21h
 
 ; ---- Raw BIOS INT 13h Sector Read/Write (1.44 MB CHS: 18 spt, 2 heads) ----
 ; AX = LBA, ES:BX = buffer
@@ -2526,6 +1729,7 @@ raw_write_and_verify:
         mov     ax, [wv_lba]
         mov     bx, [wv_buf]
         call    raw_write_sec
+        jc      .wv_next
         mov     ax, [wv_lba]
         mov     bx, VERIFY_BUF
         call    raw_read_sec
@@ -2538,9 +1742,364 @@ raw_write_and_verify:
 .wv_next:
         pop     cx
         loop    .wv_lp
+        stc
         ret
 .wv_pass:
         pop     cx
+        clc
+        ret
+
+; Only export once all three rounds have completed against a valid baseline.
+export_winner:
+        mov     byte [export_status], 1
+        cmp     byte [ST_ARR_STAT + 1], ST_PASS_R3
+        jne     .no_winner
+        cmp     word [ST_ARR_SCORE + 2], 1000
+        jne     .no_winner
+        call    sort_rankings
+        mov     word [batch_program], fn_acctune_root
+        cmp     byte [is_dos], 0
+        je      .format
+        call    find_dos_tuner
+        jc      .no_program
+.format:
+        mov     si, [batch_program]
+        call    build_winner_batch
+        jmp     .write
+.no_winner:
+        call    build_no_winner
+        call    clear_floppy_batch
+        jc      .failed
+        ret
+.no_program:
+        mov     byte [export_status], 4
+        cmp     byte [dos_floppy], 0
+        je      .done
+        mov     si, fn_acctune_root
+        call    build_winner_batch
+        call    write_floppy_dos_batch
+        jc      .done
+        mov     byte [export_status], 6
+        ret
+.write:
+        cmp     byte [is_dos], 1
+        je      .dos
+        call    write_raw_batch
+        jc      .failed
+        jmp     .success
+.dos:
+        mov     dx, fn_batch_root
+        call    dos_write_batch
+        jc      .failed
+        cmp     byte [dos_floppy], 0
+        je      .success
+        ; The floppy installer always installs the tuner to C:\ACCTUNE.COM.
+        mov     si, fn_acctune_root
+        call    build_winner_batch
+        call    write_floppy_dos_batch
+        jc      .floppy_failed
+.success:
+        mov     byte [export_status], 2
+.done:
+        ret
+.failed:
+        mov     byte [export_status], 3
+        ret
+.floppy_failed:
+        mov     byte [export_status], 5
+        ret
+
+build_winner_batch:
+        mov     di, BAT_BUF
+        push    si
+        mov     si, bat_header
+        call    app_str
+        pop     si
+        call    app_str
+        mov     si, bat_options
+        call    app_str
+        movzx   bx, byte [RANK_IDX]
+        call    get_prof_ptr
+        mov     si, [si + PROF_CMD]
+        call    app_str
+        mov     si, bat_footer
+        call    app_str
+        mov     cx, di
+        sub     cx, BAT_BUF
+        ret
+
+build_no_winner:
+        mov     di, BAT_BUF
+        mov     si, bat_no_winner
+        call    app_str
+        ret
+
+clear_floppy_batch:
+        cmp     byte [is_dos], 0
+        je      write_raw_batch
+        cmp     byte [dos_floppy], 0
+        je      .no_file
+        call    write_floppy_dos_batch
+        jnc     .done
+        cmp     ax, 2                   ; A loose COM file need not have an installer.
+        jne     .error
+.no_file:
+        clc
+.done:
+        ret
+.error:
+        stc
+        ret
+
+write_floppy_dos_batch:
+        call    pad_raw_batch
+        mov     dx, fn_batch_floppy
+        mov     si, BAT_BUF
+        mov     cx, 512
+        mov     ax, 3D02h
+        int     21h
+        jc      .return
+        jmp     dos_write_handle
+.return:
+        ret
+
+write_raw_batch:
+        call    pad_raw_batch
+        mov     ax, BAT_LBA
+        mov     bx, BAT_BUF
+        jmp     raw_write_and_verify
+
+pad_raw_batch:
+        mov     cx, BAT_BUF + 512
+        sub     cx, di
+        mov     al, 1Ah
+        rep     stosb
+        ret
+
+dos_write_batch:
+        mov     si, BAT_BUF
+        jmp     dos_create_and_write
+
+dos_update_file:
+        mov     ax, 3D02h
+        int     21h
+        jnc     dos_write_handle
+        cmp     ax, 2
+        je      dos_create_and_write
+        stc
+        ret
+
+; DX = filename, SI = buffer, CX = length.
+dos_create_and_write:
+        push    cx
+        xor     cx, cx
+        mov     ah, 3Ch
+        int     21h
+        pop     cx
+        jc      .return
+        call    dos_write_handle
+.return:
+        ret
+
+dos_write_handle:
+        mov     bx, ax
+        mov     dx, si
+        call    dos_write_checked
+        jc      .failed
+        mov     ah, 68h
+        int     21h
+        jc      .failed
+        mov     ah, 3Eh
+        int     21h
+.return:
+        ret
+.failed:
+        mov     ah, 3Eh
+        int     21h
+        stc
+        ret
+
+dos_write_checked:
+        mov     ah, 40h
+        int     21h
+        jc      .return
+        cmp     ax, cx
+        je      .return
+        stc
+.return:
+        ret
+
+; DOS 3+ appends the executable path after the PSP environment's string list.
+init_dos_paths:
+        mov     ah, 19h
+        int     21h
+        test    al, al
+        jnz     .env
+        mov     byte [dos_floppy], 1
+.env:
+        mov     ax, [002Ch]
+        test    ax, ax
+        jz      .return
+        push    ds
+        mov     ds, ax
+        xor     si, si
+        mov     cx, 7FFFh
+.scan:
+        lodsb
+        or      al, [si]
+        jz      .found
+        loop    .scan
+        jmp     .restore
+.found:
+        cmp     word [si + 1], 0
+        je      .restore
+        add     si, 3
+        mov     ax, [si]
+        or      al, 20h
+        cmp     ax, 3A61h              ; A:
+        jne     .path
+        mov     byte [cs:dos_floppy], 1
+.path:
+        mov     di, dos_acctune_path
+        mov     bx, di
+        mov     cx, 114
+.copy:
+        lodsb
+        test    al, al
+        jz      .add_filename
+        stosb
+        cmp     al, '\'
+        jne     .next
+        mov     bx, di
+.next:
+        loop    .copy
+        mov     byte [cs:dos_acctune_path], 0
+        jmp     .restore
+.add_filename:
+        push    cs
+        pop     ds
+        mov     di, bx
+        mov     si, fn_acctune_local
+        mov     cx, 12
+        rep     movsb
+.restore:
+        pop     ds
+.return:
+        ret
+
+; Prefer installed executables only if they match the version used to build the sweep.
+find_dos_tuner:
+        mov     dx, fn_acctune_utils
+        call    check_dos_tuner
+        jc      .root
+        mov     word [batch_program], fn_acctune_utils
+        jmp     .close
+.root:
+        mov     dx, fn_acctune_root
+        call    check_dos_tuner
+        jnc     .close
+        cmp     ax, 2                   ; Do not overwrite an installed, different version.
+        jne     .fail
+        mov     dx, fn_acctune_local
+        call    check_dos_tuner
+        jnc     .copy_open
+        cmp     byte [dos_acctune_path], 0
+        je      .fail
+        mov     dx, dos_acctune_path
+        call    check_dos_tuner
+        jc      .fail
+.copy_open:
+        mov     [copy_source], bx
+        mov     dx, fn_acctune_root
+        xor     cx, cx
+        mov     ah, 5Bh                 ; create new, never overwrite
+        int     21h
+        jc      .close_fail
+        mov     [copy_dest], ax
+.copy:
+        mov     bx, [copy_source]
+        mov     dx, COPY_BUF
+        mov     cx, 512
+        mov     ah, 3Fh
+        int     21h
+        jc      .copy_fail
+        test    ax, ax
+        jz      .copy_done
+        mov     bx, [copy_dest]
+        mov     cx, ax
+        call    dos_write_checked
+        jnc     .copy
+.copy_fail:
+        mov     bx, [copy_dest]
+        mov     ah, 3Eh
+        int     21h
+        jmp     .delete_copy
+.copy_done:
+        mov     bx, [copy_dest]
+        mov     ah, 3Eh
+        int     21h
+        jc      .delete_copy
+        mov     bx, [copy_source]
+.close:
+        mov     ah, 3Eh
+        int     21h
+        ret
+.delete_copy:
+        mov     dx, fn_acctune_root
+        mov     ah, 41h
+        int     21h
+.close_fail:
+        mov     bx, [copy_source]
+        mov     ah, 3Eh
+        int     21h
+.fail:
+        stc
+        ret
+
+; Return an open, rewound handle in BX. AX=2 on file not found, AX=0 on mismatch.
+check_dos_tuner:
+        mov     ax, 3D00h
+        int     21h
+        jc      .return
+        mov     bx, ax
+        xor     ebp, ebp
+        xor     di, di
+.read:
+        mov     dx, COPY_BUF
+        mov     cx, 512
+        mov     ah, 3Fh
+        int     21h
+        jc      .mismatch
+        test    ax, ax
+        jz      .end
+        add     di, ax
+        cmp     di, ACCTUNE_SIZE
+        ja      .mismatch
+        mov     si, COPY_BUF
+        mov     cx, ax
+.checksum:
+        xor     eax, eax
+        lodsb
+        imul    ebp, ebp, 31
+        add     ebp, eax
+        loop    .checksum
+        jmp     .read
+.end:
+        cmp     di, ACCTUNE_SIZE
+        jne     .mismatch
+        cmp     ebp, ACCTUNE_SUM
+        jne     .mismatch
+        xor     cx, cx
+        xor     dx, dx
+        mov     ax, 4200h
+        int     21h
+        jnc     .return
+.mismatch:
+        mov     ah, 3Eh
+        int     21h
+        xor     ax, ax
+        stc
+.return:
         ret
 
 ; ============================================================================
@@ -2549,6 +2108,9 @@ raw_write_and_verify:
 
 sort_rankings:
         ; Fill RANK_IDX[0..47] = 0..47, then selection-sort passing profiles by score desc
+        push    es
+        push    ds
+        pop     es
         mov     di, RANK_IDX
         xor     al, al
 .sr_init:
@@ -2580,6 +2142,7 @@ sort_rankings:
         inc     bx
         cmp     bx, NUM_PROFILES - 1
         jb      .sr_outer
+        pop     es
         ret
 
 ; Returns EDX = (round_reached << 20) | score (0 if not PASS or if Profile #00)
@@ -2642,22 +2205,10 @@ build_results_txt:
 .vga_y:
         call    app_str
         call    app_crlf
-
-        ; L2 Probe line
-        mov     si, rpt_l2p_lbl
+        movzx   bx, byte [export_status]
+        shl     bx, 1
+        mov     si, [export_messages + bx]
         call    app_str
-        cmp     byte [ST_SRAM_OK], 0FFh
-        je      .l2p_pend
-        mov     eax, [ST_D32_A]
-        call    app_hex32
-        mov     al, '/'
-        stosb
-        mov     eax, [ST_D32_B]
-        call    app_hex32
-        mov     si, rpt_alias_lbl
-        call    app_str
-        call    app_alias_pins
-        call    app_crlf
 
         ; Print cold-boot ACC2168 16-register snapshot (00,01,02,04,05,06,07,09,0A,0B,12,18,19,1A,1B,1C)
         mov     si, rpt_breg_lbl
@@ -2674,16 +2225,6 @@ build_results_txt:
         stosb
 .br_nx:
         loop    .br_lp
-        call    app_crlf
-
-        ; Print sample 6-dword Live-Tag Gate vector
-        mov     si, rpt_g1_lbl
-        mov     bx, ST_G1_VEC
-        call    app_gate_vec_line
-        jmp     .chk_inflight
-.l2p_pend:
-        mov     si, rpt_pending
-        call    app_str
         call    app_crlf
 
 .chk_inflight:
@@ -2747,12 +2288,16 @@ build_results_txt:
         call    app_tenths_pct
         mov     si, rpt_sp2
         call    app_str
-        mov     ax, [ST_ARR_L2 + bp]
+        mov     ax, [ST_ARR_VRAM + bp]
         call    app_tenths_5
         mov     si, rpt_sp2
         call    app_str
         mov     ax, [ST_ARR_RAM + bp]
         call    app_tenths_5
+        mov     si, rpt_sp2
+        call    app_str
+        mov     ax, [ST_ARR_ISA + bp]
+        call    app_u16_pad
         mov     si, rpt_sp2
         call    app_str
         shr     bp, 1
@@ -2766,7 +2311,7 @@ build_results_txt:
         mov     bx, bp
         call    get_prof_ptr            ; SI = profile struct
         push    si
-        add     si, 10                  ; 22-char name
+        mov     si, [si + PROF_NAME]                  ; 22-char name
         mov     cx, 22
         call    app_fixed
         call    app_crlf
@@ -2775,9 +2320,8 @@ build_results_txt:
         mov     si, rpt_cmd_pfx
         call    app_str
         pop     si
-        add     si, 32                  ; 32-char ACCTUNE flags
-        mov     cx, 32
-        call    app_trimmed
+        mov     si, [si + PROF_CMD]
+        call    app_str
         call    app_crlf
         pop     cx
         inc     cx
@@ -2804,8 +2348,7 @@ build_results_txt:
         stosb
         mov     bx, bp
         call    get_prof_ptr
-        push    si
-        add     si, 10
+        mov     si, [si + PROF_NAME]
         mov     cx, 22
         call    app_fixed
         mov     al, ' '
@@ -2817,7 +2360,7 @@ build_results_txt:
         mov     al, ' '
         stosb
 
-        ; Score + L2 MB/s + RAM MB/s if nonzero; else M0/W1 readback if L2 gate ran!
+        ; Score, VLB and RAM in MiB/s, and ISA in thousands of reads/s.
         mov     bx, bp
         shl     bx, 1
         mov     ax, [ST_ARR_SCORE + bx]
@@ -2826,49 +2369,24 @@ build_results_txt:
         call    app_tenths_pct
         mov     al, ' '
         stosb
-        mov     ax, [ST_ARR_L2 + bx]
+        mov     ax, [ST_ARR_VRAM + bx]
         call    app_tenths_5
         mov     al, ' '
         stosb
         mov     ax, [ST_ARR_RAM + bx]
         call    app_tenths_5
-        jmp     .reg_cols
-.no_sc:
-        mov     bx, bp
-        shl     bx, 2
-        mov     eax, [ST_ARR_M0 + bx]
-        or      eax, [ST_ARR_W1 + bx]
-        jz      .no_m0w1
-        ; Print "M0=XXXXXXXX YYYYYYYY" (20 chars -> wait: 7 + 1 + 5 + 1 + 5 = 19 chars!)
-        ; Use "M0:XXXXXXXXYYYYYYYY" -> "XXXXXXXX/YYYYYYYY  " (19 chars exact!)
-        mov     eax, [ST_ARR_M0 + bx]
-        call    app_hex32
-        mov     al, '/'
-        stosb
-        mov     eax, [ST_ARR_W1 + bx]
-        call    app_hex32
         mov     al, ' '
         stosb
-        stosb
+        mov     ax, [ST_ARR_ISA + bx]
+        call    app_u16_pad
         jmp     .reg_cols
-.no_m0w1:
+.no_sc:
         mov     si, rpt_noscore
         call    app_str
 
 .reg_cols:
         mov     al, ' '
         stosb
-        pop     si                      ; SI = profile struct
-        mov     al, [si + 2]            ; r04
-        call    app_hex8
-        mov     al, ' '
-        stosb
-        mov     al, [si + 5]            ; r0b
-        call    app_hex8
-        mov     al, ' '
-        stosb
-        mov     al, [si + 9]            ; r1e
-        call    app_hex8
         call    app_crlf
 
         inc     bp
@@ -3071,40 +2589,6 @@ app_hex8:
         stosb
         ret
 
-app_alias_pins:
-        mov     edx, [ST_ALIAS_MASK]
-        or      edx, edx
-        jnz     .has_al
-        mov     si, s_none
-        call    app_str
-        ret
-.has_al:
-        xor     cl, cl                  ; cl = 0..16 -> pin A(cl+2)
-.ap_lp:
-        mov     eax, 1
-        shl     eax, cl
-        test    edx, eax
-        jz      .ap_nx
-        mov     al, 'A'
-        stosb
-        mov     al, cl
-        add     al, 2
-        cmp     al, 10
-        jb      .ap_1d
-        mov     byte [es:di], '1'
-        inc     di
-        sub     al, 10
-.ap_1d:
-        add     al, '0'
-        stosb
-        mov     al, ' '
-        stosb
-.ap_nx:
-        inc     cl
-        cmp     cl, 17
-        jb      .ap_lp
-        ret
-
 app_status_14:
         ; BX = profile index -> emit 14-char status string into ES:DI
         cmp     byte [ST_IN_FLIGHT], 0
@@ -3140,21 +2624,6 @@ app_status_14:
         mov     si, st14_diagok
         jmp     .cp14
 .c_fail:
-        cmp     al, ST_GATE_FAIL
-        jne     .c_sfail
-        mov     si, st9_gfail
-        mov     cx, 9
-        rep     movsb
-        mov     al, [ST_ARR_DET + bx]
-        add     al, '0'
-        stosb
-        mov     al, ')'
-        stosb
-        mov     cx, 3
-        mov     al, ' '
-        rep     stosb
-        ret
-.c_sfail:
         cmp     al, ST_FAIL
         jne     .c_lock
         ; "FAIL@Rx(Sub#y)"
@@ -3194,28 +2663,9 @@ app_status_14:
         rep     stosb
         ret
 .c_skip:
-        mov     al, [ST_ARR_DET + bx]
-        cmp     al, 0FEh
-        je      .sk_nosram
-        cmp     al, 0FFh
+        cmp     byte [ST_ARR_DET + bx], 0FFh
         je      .sk_novga
-        cmp     al, 0FDh
-        je      .sk_manual
-        mov     si, st6_skipb
-        mov     cx, 6
-        rep     movsb
-        call    app_dec2
-        mov     al, ')'
-        stosb
-        mov     cx, 5
-        mov     al, ' '
-        rep     stosb
-        ret
-.sk_manual:
         mov     si, st14_skman
-        jmp     .cp14
-.sk_nosram:
-        mov     si, st14_sksram
         jmp     .cp14
 .sk_novga:
         mov     si, st14_skvga
@@ -3250,27 +2700,6 @@ draw_dashboard:
         mov     si, ui_hdr_title
         call    vram_puts
 
-        ; Row 1: Hardware status bar (cyan on black = 0Bh)
-        mov     di, 160 + 2
-        mov     ah, 0Bh
-        mov     si, ui_hw_lbl
-        call    vram_puts
-        cmp     byte [ST_SRAM_OK], 0FFh
-        je      .d32_pend
-        mov     eax, [ST_D32_A]
-        mov     bh, 0Eh
-        call    vram_hex32
-        mov     ax, 0B2Fh
-        stosw
-        mov     eax, [ST_D32_B]
-        mov     bh, 0Eh
-        call    vram_hex32
-        jmp     .hw_boots
-.d32_pend:
-        mov     ah, 07h
-        mov     si, rpt_pending
-        call    vram_puts
-.hw_boots:
         mov     ah, 0Bh
         mov     si, ui_boots_lbl
         call    vram_puts
@@ -3345,7 +2774,7 @@ draw_dashboard:
         cmp     bl, NUM_PROFILES
         jae     .row4
         call    get_prof_ptr
-        add     si, 10
+        mov     si, [si + PROF_NAME]
         mov     cx, 22
         mov     ah, 0Bh
         call    vram_putn
@@ -3395,7 +2824,7 @@ draw_dashboard:
         stosw
         mov     bx, bp
         call    get_prof_ptr
-        add     si, 10
+        mov     si, [si + PROF_NAME]
         push    cx
         mov     cx, 22
         mov     ah, 0Fh
@@ -3408,7 +2837,7 @@ draw_dashboard:
         call    vram_pct
         mov     ax, 0720h
         stosw
-        mov     ax, [ST_ARR_L2 + bp]
+        mov     ax, [ST_ARR_VRAM + bp]
         mov     bh, 0Bh
         call    vram_tenths
         mov     ax, 0720h
@@ -3505,7 +2934,7 @@ draw_prof_row_es:
         stosw
         push    bx
         call    get_prof_ptr
-        add     si, 10
+        mov     si, [si + PROF_NAME]
         mov     cx, 22
         mov     ah, 07h
         call    vram_putn
@@ -3552,7 +2981,7 @@ draw_prof_row_es:
         call    vram_pct
         mov     ax, 0720h
         stosw
-        mov     ax, [ST_ARR_L2 + bx]
+        mov     ax, [ST_ARR_VRAM + bx]
         mov     bh, 0Bh
         call    vram_tenths
         mov     ax, 0720h
@@ -3820,12 +3249,15 @@ restore_fat12_hdrs:
         mov     ax, 1                   ; FAT1 sector 0
         mov     bx, PRISTINE_FAT0
         call    raw_write_sec
+        jc      disk_failure
         mov     ax, 10                  ; FAT2 sector 0
         mov     bx, PRISTINE_FAT0
         call    raw_write_sec
+        jc      disk_failure
         mov     ax, 19                  ; Root Dir sector 0
         mov     bx, PRISTINE_ROOT0
         call    raw_write_sec
+        jc      disk_failure
 .rf_done:
         ret
 
@@ -4016,10 +3448,9 @@ bios_print_z:
 .ret:
         ret
 
-; BX = profile index -> SI = prof_table + BX * 64
+; BX = profile index -> SI = profile descriptor
 get_prof_ptr:
-        mov     si, bx
-        shl     si, 6
+        imul    si, bx, PROF_REC_LEN
         add     si, prof_table
         ret
 
@@ -4378,7 +3809,7 @@ log_event_locked:
         call    app_str
         movzx   bx, byte [ST_CUR_IDX]
         call    get_prof_ptr
-        add     si, 10
+        mov     si, [si + PROF_NAME]
         mov     cx, 22
         call    app_trimmed
         mov     si, ev_lock2
@@ -4397,7 +3828,7 @@ log_event_precommit:
         movzx   bx, byte [ST_CUR_IDX]
         call    get_prof_ptr
         push    si
-        add     si, 10
+        mov     si, [si + PROF_NAME]
         mov     cx, 22
         call    app_fixed
         pop     si
@@ -4411,7 +3842,9 @@ log_event_precommit:
         stosb
         mov     al, '='
         stosb
-        mov     al, [si + 2]
+        mov     al, [ST_BOOT_REGS + 3]
+        and     al, [si]
+        or      al, [si + 1]
         call    app_hex8
         mov     al, ' '
         stosb
@@ -4421,30 +3854,12 @@ log_event_precommit:
         stosb
         mov     al, '='
         stosb
-        mov     al, [si + 4]
+        mov     al, [ST_BOOT_REGS + 9]
+        and     al, [si + 4]
+        or      al, [si + 5]
         call    app_hex8
         mov     al, ')'
         stosb
-        call    log_commit_line
-        pop     es
-        popa
-        ret
-
-log_event_diag_done:
-        pusha
-        push    es
-        call    log_begin_line
-        mov     si, ev_diag
-        call    app_str
-        mov     eax, [ST_D32_A]
-        call    app_hex32
-        mov     al, '/'
-        stosb
-        mov     eax, [ST_D32_B]
-        call    app_hex32
-        mov     si, rpt_alias_lbl
-        call    app_str
-        call    app_alias_pins
         call    log_commit_line
         pop     es
         popa
@@ -4462,7 +3877,7 @@ log_event_pass:
         call    app_tenths_pct
         mov     si, ev_pass2
         call    app_str
-        mov     ax, [ST_ARR_L2 + bx]
+        mov     ax, [ST_ARR_VRAM + bx]
         call    app_tenths_5
         mov     si, ev_pass3
         call    app_str
@@ -4493,143 +3908,21 @@ log_event_fail:
         popa
         ret
 
-app_gate_vec_line:
-        ; SI = prefix label, BX = 24-byte vector in STATE_BUF (skip if all 0)
-        cmp     dword [bx], 0
-        jne     .agv_emit
-        cmp     dword [bx + 4], 0
-        je      .agv_ret
-.agv_emit:
-        call    app_str
-        mov     cx, 6
-.agv_lp:
-        mov     eax, [bx]
-        call    app_hex32
-        add     bx, 4
-        cmp     cx, 1
-        je      .agv_nx
-        mov     al, ' '
-        stosb
-.agv_nx:
-        loop    .agv_lp
-        call    app_crlf
-.agv_ret:
-        ret
-
-save_gate_snapshot:
-        ; AL = gate return (0 or 1..6). Store M0/W1 if AL<=3, or M1/EV if AL>=4!
-        pusha
-        push    ds
-        push    es
-        mov     cl, al
-        movzx   bx, byte [ST_CUR_IDX]
-        shl     bx, 2
-        mov     ax, 0D000h
-        mov     ds, ax
-        cmp     cl, 4
-        jae     .sgs_m1_ev
-        mov     eax, [03A4h]
-        mov     [cs:ST_ARR_M0 + bx], eax
-        mov     eax, [03A8h]
-        mov     [cs:ST_ARR_W1 + bx], eax
-        jmp     .sgs_g1
-.sgs_m1_ev:
-        mov     eax, [03ACh]
-        mov     [cs:ST_ARR_M0 + bx], eax
-        mov     eax, [03B4h]
-        mov     [cs:ST_ARR_W1 + bx], eax
-.sgs_g1:
-        cmp     dword [cs:ST_G1_VEC], 0
-        jne     .sgs_out
-        mov     ax, cs
-        mov     es, ax
-        mov     di, ST_G1_VEC
-        mov     si, 03A0h
-        mov     cx, 24
-        rep     movsb
-.sgs_out:
-        pop     es
-        pop     ds
-        popa
-        ret
-
-log_event_gate_mismatch:
-        ; Logs "[Bxx #yy Rz] Gate#k=XXXXXXXX (H0..EV: XXXXXXXX XXXXXXXX ...)" to BOOTLOG.TXT
-        pusha
-        push    es
-        call    log_begin_line
-        mov     si, ev_gm1
-        call    app_str
-        mov     al, [last_gate_step]
-        add     al, '0'
-        stosb
-        mov     al, ':'
-        stosb
-        mov     al, ' '
-        stosb
-        push    ds
-        mov     ax, 0D000h
-        mov     ds, ax
-        mov     bx, 03A0h
-        mov     cx, 6
-.lgm_lp:
-        mov     eax, [bx]
-        call    app_hex32
-        mov     al, ' '
-        stosb
-        add     bx, 4
-        loop    .lgm_lp
-        pop     ds
-        call    log_commit_line
-        pop     es
-        popa
-        ret
-
-log_event_skip_prereq:
-        pusha
-        push    es
-        call    log_begin_line
-        mov     si, ev_skip1
-        call    app_str
-        movzx   bx, byte [ST_CUR_IDX]
-        mov     al, [ST_ARR_DET + bx]
-        call    app_dec2
-        mov     si, ev_skip2
-        call    app_str
-        call    log_commit_line
-        pop     es
-        popa
-        ret
-
-; ============================================================================
-; Variables, Strings & 48-Profile Matrix Table (64 bytes each)
+; Variables, Strings & 48-Profile Matrix Table
 ; ============================================================================
 
 boot_reg_ids    db 00h,01h,02h,04h,05h,06h,07h,09h,0Ah,0Bh,12h,18h,19h,1Ah,1Bh,1Ch
 boot_reg_snap   db 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+safe_slots      db 04h,00h,54h, 05h,0FCh,00h, 0Bh,00h,05h, 19h,0F8h,00h
+                db 18h,0DCh,00h, 06h,00h,0B7h, 07h,0E0h,14h, 1Ah,0FEh,20h
+profile_slots   db 04h,3, 05h,4, 0Bh,9, 19h,12, 18h,11, 06h,5, 07h,6, 1Ah,13
 
 boot_drv        db 0
 is_dos          db 0
-stock_r01       db 93h
-orig_r02        db 0
-stock_r05       db 18h
-stock_r06       db 33h
-stock_r07       db 18h
-stock_r12       db 00h
-stock_r18       db 20h
-stock_r19       db 00h
 cirrus_det      db 0
 pending_key     db 0
-sh_arg_op       db 0
-sh_ret_al       db 0
-sh_arg_bx       dw 0
-sh_arg_cx       dw 0
-saved_ss        dw 0
-saved_sp        dw 0
-d000_far_ptr    dw 0000h, 0D000h
 thunk_ptr       dw 0000h, 3000h
 lfsr_seed       dd 0
-last_gate_step  db 0
 hb_count        dd 0
 hb_chars        db '|/-\'
 cur_pass_no     dw 1
@@ -4640,7 +3933,7 @@ stress_passes   dw 2
 retain_ticks    dw 3
 bench_ticks     dw 4
 tmp_vticks      dw 2
-tmp_l2_mbs      dw 0
+tmp_isa_kops      dw 0
 tmp_ram_mbs     dw 0
 tmp_vram_mbs    dw 0
 io_lba          dw 0
@@ -4654,15 +3947,43 @@ num_tmp_buf     db '        ', 0
 fn_sta          db 'AUTOTUNE.STA', 0
 fn_txt          db 'RESULTS.TXT', 0
 fn_log          db 'BOOTLOG.TXT', 0
+fn_batch_root   db 'C:\TUNED.BAT', 0
+fn_batch_floppy db 'A:\TUNED.BAT', 0
+fn_acctune_root db 'C:\ACCTUNE.COM', 0
+fn_acctune_utils db 'C:\UTILS\ACCTUNE.COM', 0
+fn_acctune_local db 'ACCTUNE.COM', 0
+dos_floppy      db 0
+dos_acctune_path:
+        times 128 db 0
+batch_program   dw fn_acctune_root
+copy_source     dw 0
+copy_dest       dw 0
+export_status   db 0
+export_messages dw bat_pending, bat_ineligible, bat_saved, bat_failed, bat_missing, bat_partial, bat_install
+bat_pending     db 0
+bat_ineligible  db ' No batch exported: baseline did not pass all three rounds.', 13,10,0
+bat_saved       db ' TUNED.BAT saved. Test DOS/Windows 95 manually before using at startup.', 13,10,0
+bat_failed      db ' ERROR: Could not write TUNED.BAT. See the winning command below.', 13,10,0
+bat_missing     db ' ERROR: Matching ACCTUNE.COM unavailable on C:. Put the matching version', 13,10
+                db ' in C:\ or C:\UTILS and reopen AUTOTUNE to export.', 13,10,0
+bat_partial     db ' C:\TUNED.BAT saved; could not update A:\TUNED.BAT.', 13,10,0
+bat_install     db ' A:\TUNED.BAT saved; use A:\INSTALL to install on C:.', 13,10,0
+bat_header      db '@ECHO OFF',13,10
+                db 'IF "%1"=="/CHECK" GOTO CHECK',13,10
+                db 'REM PB430 L1-only, round 3 winner. Apply from clean real-mode DOS.',13,10,0
+bat_options     db ' /L1 /PW- ',0
+bat_footer      db 13,10,'GOTO END',13,10,':CHECK',13,10,'SET PB430WIN=YES',13,10,':END',13,10,0
+bat_no_winner   db '@ECHO OFF',13,10,'SET PB430WIN=',13,10
+                db 'ECHO No completed, verified profile is available.',13,10,0
 
 msg_v86_err     db 'AUTOTUNE requires Real Mode (boot AUTOTUNE.IMG or press F5 before EMM386).', 0Dh, 0Ah, '$'
-msg_high_err    db 'AUTOTUNE loaded too high in conventional RAM; boot clean DOS (F5).', 0Dh, 0Ah, '$'
+msg_high_err    db 'AUTOTUNE needs its 384 KB scratch area in conventional RAM; boot clean DOS (F5).', 0Dh, 0Ah, '$'
+msg_hardware    db 'AUTOTUNE needs 512 KB conventional RAM and external L2 disabled.',13,10,0
+msg_disk_failure db 'AUTOTUNE stopped: could not safely save recovery data. Check the disk.',13,10,0
 msg_dos_done    db 'AUTOTUNE: Hardware restored to safe stock. See RESULTS.TXT for report.', 0Dh, 0Ah, '$'
 msg_halted      db 'PB430 Auto-Tuner stopped safely (stock timings restored). Safe to remove disk or reboot.', 0Dh, 0Ah, 0
-msg_d000_err    db 'ERROR: ACC2168 D000h internal Shadow RAM unavailable.', 0Dh, 0Ah, 0
 
-ui_hdr_title    db 'PB430 / ACC2168GT True 128b-Line 04=37h Sweep v1.4', 0
-ui_hw_lbl       db 'L2 Probe: ', 0
+ui_hdr_title    db 'PB430 / ACC2168GT L1-only Sweep v2.0', 0
 ui_boots_lbl    db '   Boots/Resets: ', 0
 ui_lock_msg1    db 'RECOVERED LOCKUP on Profile #', 0
 ui_lock_msg2    db ' (Round ', 0
@@ -4670,8 +3991,8 @@ ui_lock_msg3    db ') -> Marked LOCKED & continuing!', 0
 ui_clean_msg    db 'Pre-commit active: if any setting locks up, press RESET to log & continue.', 0
 ui_rnd_lbl      db 'State: Round ', 0
 ui_prof_lbl     db '  |  Active: #', 0
-ui_top_hdr      db 'TOP WINNERS:  ID Name                   Score   64K-MBs RAM-MBs Rnd', 0
-ui_win_hdr      db 'ACTIVE SWEEP: ID Name                   Status          Score   64K   RAM', 0
+ui_top_hdr      db 'TOP WINNERS:  ID Name                   Score   VLB-MBs RAM-MBs Rnd', 0
+ui_win_hdr      db 'ACTIVE SWEEP: ID Name                   Status          Score   VLB   RAM', 0
 ui_log_hdr      db 'VERBOSE ACTIVITY LOG (live play-by-play, persisted to A:\BOOTLOG.TXT):', 0
 ui_keys_bar     db '[Space]=Pause  [S]=Results  [L]=BootLog  [K]=Skip  [R]=Retest All  [Q]=Exit', 0
 ui_sum_hdr      db 'RESULTS.TXT VIEWER  ([R]=Retest All  [L]=BootLog  Up/Dn/PgUp/PgDn  [Q]=Exit)', 0
@@ -4698,38 +4019,34 @@ lbl_vlb         db 'VlbRAM'
 lbl_seed        db 'RfSeed'
 lbl_hold        db 'RfHold'
 lbl_rver        db 'RfVer '
-lbl_b64         db 'B64K  '
+lbl_bisa         db 'ISA I/O'
 lbl_b384        db 'B384K '
 lbl_bvlb        db 'BVLB  '
 
-ev_fresh_boot   db 'Initialized fresh sweep; scrubbed ACC2168/L2/VGA to safe stock.', 0
-ev_resumed_boot db 'Rebooted cleanly; scrubbed ACC2168/L2/VGA & loaded saved state.', 0
+ev_fresh_boot   db 'Initialized fresh sweep; scrubbed ACC2168/VGA to safe stock.', 0
+ev_resumed_boot db 'Rebooted cleanly; scrubbed ACC2168/VGA & loaded saved state.', 0
 ev_rnd_adv      db '=== Round complete! Advancing survivors to next round ===', 0
 ev_all_done     db '=== ALL 3 ROUNDS COMPLETE! Saved to A:\RESULTS.TXT ===', 0
 ev_lock1        db '*** LOCKUP RECOVERED on ', 0
 ev_lock2        db ' -> Marked LOCKED & advancing ***', 0
 ev_prec         db 'Pre-commit & 550ms settle -> ', 0
-ev_diag         db 'D000h L2 Probe OK: D32=', 0
 ev_pass1        db 'PASS -> Score=', 0
-ev_pass2        db '  64K=', 0
+ev_pass2        db '  VLB=', 0
 ev_pass3        db ' MB/s  RAM=', 0
 ev_pass4        db ' MB/s (scrub OK)', 0
 ev_fail1        db 'FAIL at Subtest #', 0
 ev_fail2        db ' -> Soft-caught error, scrubbed safely to stock', 0
-ev_skip1        db 'AUTO-SKIP -> Base prerequisite #', 0
-ev_skip2        db ' failed/locked earlier', 0
 
 msg_boot_cd     db 'Auto-resuming sweep in 2s... (Press [Space] to pause, [S] for summary)', 0
 msg_paused      db 'PAUSED (safe stock timings active). [Space]=Resume [S]=Summary [R]=Reset [Q]=Quit', 0
 msg_ask_rst     db 'Wipe all saved results and restart from Round 1 Profile #00? [Y/N]', 0
 msg_step0       db 'Step [0/6]: Committing pending profile to floppy + 550ms head settle...', 0
-msg_step_dg     db 'Step [Diag]: Probing L2 Data SRAM (D31:0) & A2..A18 Pins via D000h Shadow...', 0
-msg_step1       db 'Step [1/6]: Applying registers + D000h L2 Tag-Init & Soft Gate check...', 0
+msg_step1       db 'Step [1/6]: Applying chipset settings and checking ISA timer I/O...', 0
 msg_step2       db 'Step [2/6]: 384 KB Burst LFSR + Opposite-Polarity + Byte/Word RMW stress...', 0
-msg_step3       db 'Step [3/6]: 128K/256K L2 Eviction Thrash + Cross-Page Posted-Write RAW...', 0
+msg_step3       db 'Step [3/6]: 128K/256K row thrash + cross-page read-after-write...', 0
 msg_step4       db 'Step [4/6]: Cross-Segment Dynamic FAR Code-Fetch & I-Cache stress...', 0
 msg_step5       db 'Step [5/6]: Cirrus VLB VRAM stress + DRAM Slow-Refresh Retention hold...', 0
-msg_step6       db 'Step [6/6]: Measuring 64K Cache, 384K DRAM & VLB VRAM MB/s throughput...', 0
+msg_step6       db 'Step [6/6]: Measuring ISA I/O, 384K DRAM & VLB VRAM throughput...', 0
 msg_step_ok     db 'Idle (chipset scrubbed to safe stock defaults).', 0
 
 rpt_line_eq     db '==============================================================================', 0Dh, 0Ah, 0
@@ -4741,19 +4058,15 @@ rpt_of3_lbl     db '/3)', 0
 rpt_complete    db 'ALL 3 ROUNDS COMPLETE', 0
 rpt_boots_lbl   db '  |  Boots/Resets: ', 0
 rpt_vga_lbl     db '  |  Cirrus VLB: ', 0
-rpt_l2p_lbl     db ' L2 Probe: D32=', 0
-rpt_alias_lbl   db '  Alias=', 0
 rpt_breg_lbl    db ' BootRegs(00..1Ch): ', 0
-rpt_g1_lbl      db ' Sample Gate(H0..EV): ', 0
-ev_gm1          db 'Gate#', 0
-rpt_pending     db 'PENDING', 0
 rpt_inflight1   db ' >>> CURRENTLY TESTING #', 0
 rpt_inflight2   db ' (Round ', 0
 rpt_inflight3   db ') - IF LOG ENDS HERE, THIS PROFILE LOCKED! <<<', 0Dh, 0Ah, 0
-rpt_top_hdr     db ' Rk ID    Score  64K-MBs RAM-MBs  Rnd  Profile Name & Register Summary', 0Dh, 0Ah, 0
-rpt_cmd_pfx     db '        Regs/Desc: ', 0
-rpt_all_hdr     db ' ID Name                   Status           Score / Gate Hex   04 0B 1E', 0Dh, 0Ah, 0
-rpt_noscore     db '    ---   ---   ---', 0
+rpt_top_hdr     db ' Rk ID    Score   VLB    RAM    ISA  Rnd  Profile Name', 0Dh, 0Ah
+                db '                  MiB/s  MiB/s  kreads/s', 0Dh, 0Ah, 0
+rpt_cmd_pfx     db '        ACCTUNE /L1 /PW- ', 0
+rpt_all_hdr     db ' ID Name                   Status           Score   VLB   RAM   ISA', 0Dh, 0Ah, 0
+rpt_noscore     db '    ---   ---   ---   ---', 0
 rpt_sp2         db '  ', 0
 s_yes           db 'YES', 0
 s_no            db 'NO', 0
@@ -4765,101 +4078,10 @@ st14_pass1      db 'PASS R1       '
 st14_pass2      db 'PASS R2       '
 st14_pass3      db 'PASS R3 (OK)  '
 st14_diagok     db 'DIAG COMPLETE '
-st14_sksram     db 'SKIP(NoSRAM)  '
 st14_skvga      db 'SKIP(NoCirrus)'
 st14_skman      db 'SKIP(Manual)  '
-st9_gfail       db 'FAIL(Gate'
 st6_fail        db 'FAIL@R'
 st8_locked      db 'LOCKED@R'
-st6_skipb       db 'SKIP(#'
 
-; 17 single-bit XOR pairs for A2..A18 (copied to D000:0280h)
-alias_tbl:
-        db 00h, 40h, 00h, 01h, 00h, 40h, 04h, 01h   ; A2
-        db 00h, 40h, 10h, 01h, 00h, 40h, 18h, 01h   ; A3
-        db 00h, 40h, 20h, 01h, 00h, 40h, 30h, 01h   ; A4
-        db 00h, 40h, 40h, 01h, 00h, 40h, 60h, 01h   ; A5
-        db 00h, 40h, 50h, 01h, 00h, 40h, 10h, 01h   ; A6
-        db 00h, 40h, 80h, 01h, 00h, 40h, 00h, 01h   ; A7
-        db 00h, 40h, 90h, 01h, 00h, 40h, 90h, 00h   ; A8
-        db 00h, 40h, 0A0h,01h, 00h, 40h, 0A0h,03h   ; A9
-        db 00h, 40h, 0B0h,01h, 00h, 40h, 0B0h,05h   ; A10
-        db 00h, 40h, 0C0h,01h, 00h, 40h, 0C0h,09h   ; A11
-        db 00h, 40h, 0D0h,01h, 00h, 40h, 0D0h,11h   ; A12
-        db 00h, 40h, 0E0h,01h, 00h, 40h, 0E0h,21h   ; A13
-        db 00h, 40h, 0F0h,01h, 00h, 40h, 0F0h,41h   ; A14
-        db 00h, 40h, 00h, 02h, 00h, 48h, 00h, 02h   ; A15 (Pin 26)
-        db 00h, 40h, 10h, 02h, 00h, 50h, 10h, 02h   ; A16 (Pin 1)
-        db 00h, 40h, 20h, 02h, 00h, 60h, 20h, 02h   ; A17 (+128K)
-        db 00h, 20h, 00h, 03h, 00h, 60h, 00h, 03h   ; A18 (+256K)
-
-; ============================================================================
-; 48-Profile Focused L2 Lead-Off & Timing Sweep Matrix (64 bytes each!)
-; ============================================================================
-; Byte  0: flags (01=L1, 02=L2, 08=VGA_R8, 20=L1GATE_BURST, 40=NOPAGE, 80=DIAG)
-; Byte  1: r01_ovr (00=stock, 92h=1WS Rd, 90h=3T RAS+1WS Rd, 52h=1WS Wr+Rd, 12h=0WS Wr+1WS Rd)
-; Byte  2: r04 (35h=1WS 16B+Bst, 25h=1WS 16B NoBst, 21h=1WS 4B NoBst, 31h=1WS 4B+Bst, 33h=POST)
-; Byte  3: r06_ovr (00=stock, B7h=40MHz, 12h=50MHz, 23h=25MHz, 77h=extra)
-; Byte  4: r07_ovr (00=stock, 14h=40MHz/Cold, 1Ch, 1Fh)
-; Byte  5: r0b (15h=std, 19h=2T CASRd, 1Dh=3T CASRd, 39h=3T R2C+2T Rd, 7Dh=Max DRAM)
-; Byte  6: r12_or (00=2T Page R2C, 80h=3T Page R2C)
-; Byte  7: r18_bits (00=RA-, 20h=RA+, 23h=/R8 /BR4 /AT-)
-; Byte  8: r1a_norm (24h=std, A4h=ADS Front Delay, 04h=Pipe ON, 84h=ADS+Pipe, 20h=MPOL0, A0h=ADS+MPOL0)
-; Byte  9: r1e (79h=WB/std, 59h=WT, 39h, 69h, 71h=2Bank, F9h, 78h=32K, 7Bh=256K)
-; Bytes 10..31: 22-byte Name
-; Bytes 32..63: 32-byte Regs/Notes
+; Generated masks and command strings from autotune_profiles.txt
 prof_table:
-  ; #00..#02: Diag + Stock Baseline + R3 Cacheless Reference Winner
-  db 80h,00h,33h,00h,00h,15h,00h,00h,24h,00h, 'L2 SRAM/Pin/Boot Regs ', 'EKH D32 + Alias + 00..1Ch Dump  '
-  db 01h,00h,54h,00h,00h,05h,00h,20h,24h,00h, 'Stock Baseline (L1 ON)', 'ACCTUNE /OFF /L1 (100.0% Ref)   '
-  db 09h,00h,54h,00h,00h,05h,00h,23h,24h,00h, 'Cacheless R3 Winner   ', 'ACCTUNE /L1 /R8 /BR4 /AT- /VM57 '
-  ; #03..#14: Group A - TRUE 128-Bit (16B) Line 04h=37h (b2:1=11, acc2046 p.26!) Write-Through
-  db 03h,00h,37h,00h,00h,15h,00h,00h,24h,59h, 'A1: 04=37h 128b Bst WT', '04=37(1WS,128b Bst) 1E=59(WT)   '
-  db 03h,93h,37h,33h,18h,15h,00h,00h,24h,59h, 'A2: 04=37h WT + 33MHz ', '04=37 1E=59 06=33/07=18(33MHz)  '
-  db 03h,92h,37h,00h,00h,15h,00h,00h,24h,59h, 'A3: 04=37h WT + 01=92h', '04=37 1E=59 01=92(1WS DRAM Rd)  '
-  db 03h,92h,37h,33h,18h,15h,00h,00h,24h,59h, 'A4: 04=37h WT 33M+92h ', '04=37 1E=59 06=33 07=18 01=92   '
-  db 03h,00h,37h,00h,00h,15h,00h,00h,0A4h,59h,'A5: 04=37h WT + ADSDly', '04=37 1E=59 1A=A4(ADS# Delay)   '
-  db 03h,00h,37h,00h,00h,15h,00h,00h,04h,59h, 'A6: 04=37h WT + PipeON', '04=37 1E=59 1A=04(Pipeline ON)  '
-  db 03h,00h,37h,00h,00h,05h,00h,00h,24h,59h, 'A7: 04=37h WT + PC- 0T', '04=37 1E=59 0B=05(0T Precharge) '
-  db 03h,00h,37h,00h,00h,19h,00h,00h,24h,59h, 'A8: 04=37h WT + 2T Rd ', '04=37 1E=59 0B=19(2T CAS Read)  '
-  db 03h,00h,37h,00h,00h,39h,80h,00h,24h,59h, 'A9: 04=37h WT + 3T R2C', '04=37 1E=59 0B=39 12|=80(3T R2C)'
-  db 03h,00h,37h,00h,00h,15h,00h,20h,24h,59h, 'A10:04=37h WT + RA+   ', '04=37 1E=59 18=20(ReadAhead ON) '
-  db 03h,00h,77h,00h,00h,15h,00h,00h,24h,59h, 'A11:04=77h 128b WT+W0+', '04=77(1WS,128b+W0+) 1E=59(WT)   '
-  db 0Bh,00h,37h,00h,00h,15h,00h,03h,24h,59h, 'A12:04=37h WT + /VM57 ', '04=37 1E=59 /R8 /BR4 /AT- /VM57 '
-  ; #15..#28: Group B - TRUE 128-Bit (16B) Line 04h=37h Write-Back (1Eh=79h) + Speed & Margins
-  db 03h,00h,37h,00h,00h,15h,00h,00h,24h,79h, 'B1: 04=37h 128b Bst WB', '04=37(1WS,128b Bst) 1E=79(WB)   '
-  db 03h,93h,37h,33h,18h,15h,00h,00h,24h,79h, 'B2: 04=37h WB + 33MHz ', '04=37 1E=79 06=33/07=18(33MHz)  '
-  db 03h,92h,37h,00h,00h,15h,00h,00h,24h,79h, 'B3: 04=37h WB + 01=92h', '04=37 1E=79 01=92(1WS DRAM Rd)  '
-  db 03h,92h,37h,33h,18h,15h,00h,00h,24h,79h, 'B4: 04=37h WB 33M+92h ', '04=37 1E=79 06=33 07=18 01=92   '
-  db 03h,00h,37h,00h,00h,15h,00h,00h,0A4h,79h,'B5: 04=37h WB + ADSDly', '04=37 1E=79 1A=A4(ADS# Delay)   '
-  db 03h,00h,37h,00h,00h,15h,00h,00h,04h,79h, 'B6: 04=37h WB + PipeON', '04=37 1E=79 1A=04(Pipeline ON)  '
-  db 03h,00h,37h,00h,00h,16h,00h,00h,24h,79h, 'B7: 04=37h WB 3T CASWr', '04=37 1E=79 0B=16(3T CAS Write) '
-  db 03h,00h,37h,00h,00h,3Bh,00h,00h,24h,79h, 'B8: 04=37h WB 4T CASWr', '04=37 1E=79 0B=3B(3T R2C+4T Wr) '
-  db 03h,50h,37h,00h,00h,7Fh,80h,00h,24h,79h, 'B9: 04=37h WB MaxDRAM ', '04=37 1E=79 01=50 0B=7F 12|=80  '
-  db 03h,00h,37h,23h,18h,16h,00h,00h,24h,79h, 'B10:04=37h WB 25MHzTbl', '04=37 1E=79 06=23(25MHz) 0B=16  '
-  db 03h,00h,37h,00h,00h,15h,00h,20h,24h,79h, 'B11:04=37h WB + RA+   ', '04=37 1E=79 18=20(ReadAhead ON) '
-  db 03h,00h,77h,00h,00h,15h,00h,00h,24h,79h, 'B12:04=77h 128b WB+W0+', '04=77(1WS,128b+W0+) 1E=79(WB)   '
-  db 0Bh,00h,37h,00h,00h,15h,00h,03h,24h,79h, 'B13:04=37h WB + /VM57 ', '04=37 1E=79 /R8 /BR4 /AT- /VM57 '
-  db 0Bh,00h,77h,00h,00h,05h,00h,23h,24h,79h, 'B14:04=77h WB MAX+VM57', '04=77 1E=79 0B=05 /RA+ /VM57    '
-  ; #29..#38: Group C - 04h=27h (Non-Burst 128b), 04h=17h/57h (0-WS 128b!), & 04h=3Fh (128b+486 CB!)
-  db 03h,00h,27h,00h,00h,15h,00h,00h,24h,59h, 'C1: 04=27h 128b NoB WT', '04=27(1WS,128b NoBst) 1E=59(WT) '
-  db 03h,00h,27h,00h,00h,15h,00h,00h,24h,79h, 'C2: 04=27h 128b NoB WB', '04=27(1WS,128b NoBst) 1E=79(WB) '
-  db 03h,92h,27h,33h,18h,15h,00h,00h,24h,59h, 'C3: 04=27h WT 33M+92h ', '04=27 1E=59 06=33 07=18 01=92   '
-  db 03h,00h,17h,00h,00h,15h,00h,00h,24h,59h, 'C4: 04=17h 0WS 128b WT', '04=17(0WS,128b Bst) 1E=59(WT)   '
-  db 03h,00h,17h,00h,00h,15h,00h,00h,24h,79h, 'C5: 04=17h 0WS 128b WB', '04=17(0WS,128b Bst) 1E=79(WB)   '
-  db 03h,93h,17h,33h,18h,15h,00h,00h,24h,59h, 'C6: 04=17h 0WS WT 33M ', '04=17 1E=59 06=33/07=18(33MHz)  '
-  db 03h,93h,17h,33h,18h,16h,00h,00h,24h,79h, 'C7: 04=17h 0WS WB 33M ', '04=17 1E=79 06=33 0B=16         '
-  db 0Bh,00h,57h,00h,00h,15h,00h,03h,24h,59h, 'C8: 04=57h 0WS+W0+WT  ', '04=57(0WS+W0+,128b) 1E=59 /VM57 '
-  db 0Bh,00h,57h,00h,00h,15h,00h,03h,24h,79h, 'C9: 04=57h 0WS+W0+WB  ', '04=57(0WS+W0+,128b) 1E=79 /VM57 '
-  db 03h,00h,3Fh,00h,00h,15h,00h,00h,24h,59h, 'C10:04=3Fh 128b+CB+ WT', '04=3F(1WS,128b+486 CB!) 1E=59   '
-  ; #39..#47: Group D - 04h=3Fh WB, L1-Burst Gate on 37h/3Fh, 1Eh/Geom Variants, & Non-Page DRAM
-  db 03h,00h,3Fh,00h,00h,15h,00h,00h,24h,79h, 'D1: 04=3Fh 128b+CB+ WB', '04=3F(1WS,128b+486 CB!) 1E=79   '
-  db 23h,00h,37h,00h,00h,15h,00h,00h,24h,59h, 'D2: L1-Burst 04=37h WT', 'CR0.CD=0 L1+L2 Gate 04=37 WT    '
-  db 23h,00h,37h,00h,00h,15h,00h,00h,24h,79h, 'D3: L1-Burst 04=37h WB', 'CR0.CD=0 L1+L2 Gate 04=37 WB    '
-  db 23h,00h,3Fh,00h,00h,15h,00h,00h,24h,79h, 'D4: L1-Burst 04=3Fh WB', 'CR0.CD=0 L1+L2 Gate 04=3F(CB+)  '
-  db 03h,00h,37h,00h,00h,15h,00h,00h,24h,19h, 'D5: 04=37h WT 1Eh=19h ', '04=37 1E=19(b6=0 WT) 0B=15      '
-  db 03h,00h,37h,00h,00h,15h,00h,00h,24h,0D9h,'D6: 04=37h WT 1Eh=D9h ', '04=37 1E=D9(b7=1 WT) 0B=15      '
-  db 03h,00h,37h,00h,00h,15h,00h,00h,24h,58h, 'D7: 32K Geom 04=37h WT', '1D=7F 1E=58(32K WT) 04=37(128b) '
-  db 03h,00h,37h,00h,00h,15h,00h,00h,24h,7Bh, 'D8: 256K Geom 04=37hWB', '1D=F8 1E=7B(256K WB) 04=37(128b)'
-  db 43h,92h,37h,00h,00h,19h,00h,00h,24h,59h, 'D9: PageOFF 04=37h WT ', '05h b4=0(Non-Page) 04=37 WT     '
-prof_table_end:

@@ -1,0 +1,49 @@
+# Profile name | ACCTUNE options (L1 on and posted writes off are implicit)
+Boot register snapshot|
+Clean boot baseline|
+33 MHz defaults|/RA /ISA8
+Read sampling|/RA
+ISA 8 MHz|/ISA8
+ISA turbo 11 MHz|/ISA11
+Address pipeline|/RA /ISA8 /PIPE
+Fast DMA clock|/RA /ISA8 /FDMA
+Pipeline and DMA|/RA /ISA8 /PIPE /FDMA
+Refresh /4|/RA /ISA8 /R4
+Refresh /8|/RA /ISA8 /R8
+Refresh /4 + BR4|/RA /ISA8 /R4 /BR4
+Refresh /4 + AT off|/RA /ISA8 /R4 /BR4 /AT-
+Refresh /8 + BR4|/RA /ISA8 /R8 /BR4
+Refresh /8 + AT off|/RA /ISA8 /R8 /BR4 /AT-
+Refresh /8 + BR8|/RA /ISA8 /R8 /BR8 /AT-
+Refresh /16 + BR8|/RA /ISA8 /R16 /BR8 /AT-
+Pipeline + refresh /4|/RA /ISA8 /PIPE /R4 /BR4 /AT-
+Pipeline + refresh /8|/RA /ISA8 /PIPE /R8 /BR4 /AT-
+Pipeline + DMA + /8|/RA /ISA8 /PIPE /FDMA /R8 /BR4 /AT-
+Turbo ISA + refresh /4|/RA /ISA11 /R4 /BR4 /AT-
+Turbo ISA + refresh /8|/RA /ISA11 /R8 /BR4 /AT-
+Turbo + pipe + /4|/RA /ISA11 /PIPE /R4 /BR4 /AT-
+Turbo + pipe + /8|/RA /ISA11 /PIPE /R8 /BR4 /AT-
+Turbo + pipe + DMA|/RA /ISA11 /PIPE /FDMA /R8 /BR4 /AT-
+VLB I/O + 54 MHz|/RA /ISA8 /R4 /BR4 /VIO /VM54
+VLB I/O + 57 MHz|/RA /ISA8 /R4 /BR4 /VIO /VM57
+Refresh /4 + VLB 57|/RA /ISA8 /R4 /BR4 /AT- /VIO /VM57
+Refresh /8 + VLB 57|/RA /ISA8 /R8 /BR4 /AT- /VIO /VM57
+Refresh /8 + VLB 59|/RA /ISA8 /R8 /BR4 /AT- /VIO /VM59
+Refresh /8 + VLB 61|/RA /ISA8 /R8 /BR4 /AT- /VIO /VM61
+Refresh /8 + VLB 63|/RA /ISA8 /R8 /BR4 /AT- /VIO /VM63
+Refresh /8 + VLB 64|/RA /ISA8 /R8 /BR4 /AT- /VIO /VM64
+Pipe + /4 + VLB 57|/RA /ISA8 /PIPE /R4 /BR4 /AT- /VIO /VM57
+Pipe + /8 + VLB 57|/RA /ISA8 /PIPE /R8 /BR4 /AT- /VIO /VM57
+Pipe + /8 + VLB 61|/RA /ISA8 /PIPE /R8 /BR4 /AT- /VIO /VM61
+Pipe + /8 + VLB 64|/RA /ISA8 /PIPE /R8 /BR4 /AT- /VIO /VM64
+Pipe + DMA + VLB 57|/RA /ISA8 /PIPE /FDMA /R8 /BR4 /AT- /VIO /VM57
+Pipe + DMA + VLB 61|/RA /ISA8 /PIPE /FDMA /R8 /BR4 /AT- /VIO /VM61
+Turbo + /4 + VLB 57|/RA /ISA11 /R4 /BR4 /AT- /VIO /VM57
+Turbo + /8 + VLB 57|/RA /ISA11 /R8 /BR4 /AT- /VIO /VM57
+Turbo + pipe + VLB 57|/RA /ISA11 /PIPE /R4 /BR4 /AT- /VIO /VM57
+Turbo + /8 + pipe + 57|/RA /ISA11 /PIPE /R8 /BR4 /AT- /VIO /VM57
+Turbo + pipe + VLB 61|/RA /ISA11 /PIPE /R8 /BR4 /AT- /VIO /VM61
+Turbo + pipe + VLB 64|/RA /ISA11 /PIPE /R8 /BR4 /AT- /VIO /VM64
+Turbo + DMA + VLB 64|/RA /ISA11 /PIPE /FDMA /R8 /BR4 /AT- /VIO /VM64
+Tight CAS + precharge|/RA /ISA8 /R4 /BR4 /C1 /PC+ /VIO /VM57
+Tight CAS + pipeline|/RA /ISA8 /PIPE /R8 /BR4 /AT- /C1 /PC- /VIO /VM57
